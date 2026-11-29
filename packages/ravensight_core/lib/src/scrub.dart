@@ -4,29 +4,38 @@
 // scrub-vectors.json (contract version 8), timing cases included.
 //
 // In order:
-//  1. A URL loses any `user:password@` (up to the last `@` before the
-//     path), its query and its fragment. The scheme is the whole word before
-//     `://`, from a word boundary where ASCII letters, digits, `_`, `+`, `.`,
-//     `-` and every character outside ASCII are word characters (contract
-//     8), so `1.https://` and `éhttps://` are URLs too. A `(` or `)` does
-//     not end the query.
+//  1. A URL (version 7's rule: the scheme starts with an ASCII letter that
+//     does not follow a letter, digit, `+`, `.` or `-`) loses any
+//     `user:password@` (up to the last `@` before the path), its query and
+//     its fragment. A `(` or `)` does not end the query.
 //  2. `Bearer <token>`, a JWT-shaped string and a `gt_` key become `[token]`.
 //  3. An email address becomes `[email]`.
 //  4. `C:\Users\<name>`, `C:\Documents and Settings\<name>` (either slash,
 //     after any character), `/Users/<name>` and `/home/<name>` become `~`.
 //     The name is the whole folder, spaces included, and may be empty.
-//  5. IPv4, then IPv6 in full or compressed with `::` (when it has a digit
-//     or ends in an IPv4 address: `::1`, `fe80::1`, `::ffff:1.2.3.4`)
-//     become `[ip]`. Every boundary but the URL's is an ASCII word boundary.
+//  5. IPv4, then IPv6 in full or compressed with `::` when it has a digit,
+//     then a short form ending in an IPv4 address (`::ffff:1.2.3.4`)
+//     become `[ip]`. Every boundary is an ASCII word boundary.
 //  6. A run of 32 or more characters from `[A-Za-z0-9+/=_-]` becomes
 //     `[token]` unless it is a name or a path (contract 7). Scrubbing wins
 //     on doubt: the keep rules only narrow.
+//  7. Last (contract 8): every `://` again, with the scheme the whole word
+//     before it (possibly empty), from a boundary where ASCII letters,
+//     digits, `_`, `+`, `.`, `-` and every character outside ASCII are word
+//     characters: first any userinfo, then the query and fragment. So
+//     `1.https://` and `éhttps://` lose their query too. It only removes
+//     more than version 7 did.
 //
+// `\s` is the ECMAScript set, the server's.
 // Every rule is linear in its input: a pattern that starts with a repeated
 // class has a lookbehind for that class, so a match is tried only where a
 // run starts.
 
-final RegExp _urlQuery = RegExp(r'''(?<![A-Za-z0-9_+.\-\u0080-\uFFFF])([A-Za-z0-9_+.\-\u0080-\uFFFF]+://)(?:[^\s/?#'"<>]*@)?([^\s?#'"<>]*)(?:[?#][^\s'"<>]*)?''');
+final RegExp _urlQuery = RegExp(r'''(?<![a-z0-9+.-])([a-z][a-z0-9+.-]*://)(?:[^\s/?#'"<>]*@)?([^\s?#'"<>]*)(?:[?#][^\s'"<>]*)?''', caseSensitive: false);
+// Contract 8's last URL passes, after the long runs, so they only ever
+// remove more than version 7 did. The scheme word may be empty.
+final RegExp _urlUserinfo = RegExp(r'''(?<![A-Za-z0-9_+.\-\u0080-\uFFFF])([A-Za-z0-9_+.\-\u0080-\uFFFF]*://)[^\s/?#'"<>]*@''');
+final RegExp _urlQueryLast = RegExp(r'''(?<![A-Za-z0-9_+.\-\u0080-\uFFFF])([A-Za-z0-9_+.\-\u0080-\uFFFF]*://)([^\s?#'"<>]*)(?:[?#][^\s'"<>]*)?''');
 final RegExp _bearer = RegExp(r'\bBearer\s+[A-Za-z0-9\-._~+/]+=*', caseSensitive: false);
 final RegExp _jwt = RegExp(r'\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]*');
 final RegExp _gtKey = RegExp(r'\bgt_[A-Za-z0-9_]+');
@@ -36,7 +45,10 @@ final RegExp _homeUnix = RegExp(r'''/(?:Users|home)/[^/\\'"<>:\r\n]*''');
 final RegExp _homeWindows = RegExp(r'''[A-Za-z]:[\\/](?:Users|Documents and Settings)[\\/][^/\\'"<>:\r\n]*''', caseSensitive: false);
 final RegExp _ipv4 = RegExp(r'\b(?:\d{1,3}\.){3}\d{1,3}\b');
 final RegExp _ipv6Full = RegExp(r'\b(?:[0-9a-f]{1,4}:){7}[0-9a-f]{1,4}\b', caseSensitive: false);
-final RegExp _ipv6Short = RegExp(r'(?:\b[0-9a-f]{1,4}(?::[0-9a-f]{1,4}){0,6})?::(?:[0-9a-f]{1,4}(?::[0-9a-f]{1,4}){0,6}\b)?(?::?\[ip\])?', caseSensitive: false);
+final RegExp _ipv6Short = RegExp(r'(?:\b[0-9a-f]{1,4}(?::[0-9a-f]{1,4}){0,6})?::(?:[0-9a-f]{1,4}(?::[0-9a-f]{1,4}){0,6}\b)?', caseSensitive: false);
+// A short form that ends in an IPv4 address (`::ffff:1.2.3.4`, already
+// `::ffff:[ip]` here): a run of hex digits and colons holding `::`.
+final RegExp _ipv6Mapped = RegExp(r'(?<![0-9A-Fa-f:])[0-9A-Fa-f:]*:\[ip\]');
 final RegExp _longRun = RegExp(r'(?<![A-Za-z0-9+/=_-])[A-Za-z0-9+/=_-]{32,}');
 final RegExp _digit = RegExp(r'\d');
 
@@ -109,6 +121,9 @@ String scrubText(String value) {
       .replaceAll(_homeUnix, '~')
       .replaceAll(_ipv4, '[ip]')
       .replaceAll(_ipv6Full, '[ip]')
-      .replaceAllMapped(_ipv6Short, (m) => _digit.hasMatch(m[0]!) || m[0]!.endsWith('[ip]') ? '[ip]' : m[0]!)
-      .replaceAllMapped(_longRun, _tokenRun);
+      .replaceAllMapped(_ipv6Short, (m) => _digit.hasMatch(m[0]!) ? '[ip]' : m[0]!)
+      .replaceAllMapped(_ipv6Mapped, (m) => m[0]!.contains('::') ? '[ip]' : m[0]!)
+      .replaceAllMapped(_longRun, _tokenRun)
+      .replaceAllMapped(_urlUserinfo, (m) => m[1]!)
+      .replaceAllMapped(_urlQueryLast, (m) => '${m[1]}${m[2]}');
 }

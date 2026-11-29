@@ -15,14 +15,16 @@
     `_` or `-`, is caught, quoted or not. A long name with no call or
     member place, a relative folder with no extension and a request path
     after a host name now become `[token]` too: scrubbing wins on doubt.
-  - A URL is found wherever its scheme starts (`1.https://...`, a scheme
-    joined to letters outside ASCII), loses any `user:password@` up to the
-    last `@`, and its query and fragment no longer stop at `(` or `)`.
+  - A URL loses any `user:password@` up to the last `@`, and its query
+    and fragment no longer stop at `(` or `)`. A last pass, after every
+    other rule, finds a URL wherever its scheme starts (`1.https://...`, a
+    scheme joined to letters outside ASCII, a URL inside another URL's
+    path), so it only ever removes more.
   - IPv6 short forms become `[ip]`, including one that ends in an IPv4
     address (`::ffff:1.2.3.4`).
   - A Windows home folder is found after any character, and a home folder
     name may be empty, as on the server.
-  - Every rule runs in time linear in its input; the tests scrub 35
+  - Every rule runs in time linear in its input; the tests scrub 40
     adversarial 100,000 character lines, each within 3 seconds.
 
 ## 0.2.0 - 2026-11-19

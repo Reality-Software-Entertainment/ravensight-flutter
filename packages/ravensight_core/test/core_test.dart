@@ -133,7 +133,7 @@ void main() {
       final scrub = fixture('scrub-vectors.json');
       expect(scrub['version'], 8);
       final cases = scrub['cases'] as List;
-      expect(cases.length, greaterThanOrEqualTo(95));
+      expect(cases.length, greaterThanOrEqualTo(106));
       final failed = <String>[];
       for (final v in cases) {
         final c = v as Map<String, dynamic>;
@@ -153,7 +153,7 @@ void main() {
       final length = timing['length'] as int;
       final maxMs = timing['max_ms'] as int;
       final cases = timing['cases'] as List;
-      expect(cases.length, greaterThanOrEqualTo(35));
+      expect(cases.length, greaterThanOrEqualTo(40));
       for (final v in cases) {
         final c = v as Map<String, dynamic>;
         final repeat = c['repeat'] as String;
