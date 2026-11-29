@@ -27,9 +27,11 @@
     secret and leaves part of it behind.
   - A Windows home folder is found after any character, and a home folder
     name may be empty, as on the server.
+  - Two email addresses glued together (`a@b.com_c@d.com`,
+    `a@b.com+c@d.com`) both become `[email]`.
   - JWT-shaped strings use the server's pattern, skipping a segment once
     it fails there, so `-eyJ-eyJ-eyJ...` no longer takes quadratic time.
-  - Every rule runs in time linear in its input; the tests scrub 45
+  - Every rule runs in time linear in its input; the tests scrub 50
     adversarial 100,000 character lines, each within 3 seconds.
 
 ## 0.2.0 - 2026-11-19

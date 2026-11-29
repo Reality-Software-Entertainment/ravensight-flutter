@@ -71,6 +71,31 @@ String _replaceJwts(String text) {
 }
 final RegExp _gtKey = RegExp(r'\bgt_[A-Za-z0-9_]+');
 final RegExp _email = RegExp(r'(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}');
+// After each match another address may start right where it ended
+// (`a@b.com_c@d.com`, `a@b.com+c@d.com`), tried in place (contract 8).
+final RegExp _emailAt = RegExp(r'[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}');
+
+String _replaceEmails(String text) {
+  final out = StringBuffer();
+  var copied = 0;
+  var from = 0;
+  while (from <= text.length) {
+    final found = _email.allMatches(text, from).iterator;
+    if (!found.moveNext()) break;
+    out
+      ..write(text.substring(copied, found.current.start))
+      ..write('[email]');
+    var end = found.current.end;
+    for (var glued = _emailAt.matchAsPrefix(text, end); glued != null; glued = _emailAt.matchAsPrefix(text, end)) {
+      out.write('[email]');
+      end = glued.end;
+    }
+    copied = from = end;
+  }
+  if (copied == 0) return text;
+  out.write(text.substring(copied));
+  return out.toString();
+}
 final RegExp _homeUnix = RegExp(r'''/(?:Users|home)/[^/\\'"<>:\r\n]*''');
 // No `\b` before the drive letter: `1C:\Users\ann` loses `ann` too.
 final RegExp _homeWindows = RegExp(r'''[A-Za-z]:[\\/](?:Users|Documents and Settings)[\\/][^/\\'"<>:\r\n]*''', caseSensitive: false);
@@ -142,18 +167,24 @@ String _tokenRun(Match m) {
 /// The scrubbed text. Idempotent: scrubbing twice changes nothing more.
 String scrubText(String value) {
   if (value.isEmpty) return value;
-  return _replaceJwts(value
-          .replaceAllMapped(_urlQuery, (m) => '${m[1]}${m[2]}')
-          .replaceAll(_bearer, '[token]'))
-      .replaceAll(_gtKey, '[token]')
-      .replaceAll(_email, '[email]')
-      .replaceAll(_homeWindows, '~')
-      .replaceAll(_homeUnix, '~')
-      .replaceAll(_ipv4, '[ip]')
-      .replaceAll(_ipv6Full, '[ip]')
-      .replaceAllMapped(_ipv6Short, (m) => _digit.hasMatch(m[0]!) ? '[ip]' : m[0]!)
-      .replaceAllMapped(_longRun, _tokenRun)
-      .replaceAllMapped(_ipv6Mapped, (m) => m[0]!.contains('::') ? '[ip]' : m[0]!)
-      .replaceAllMapped(_urlUserinfo, (m) => m[1]!)
-      .replaceAllMapped(_urlQueryLast, (m) => '${m[1]}${m[2]}');
+  return _rules.fold(value, (text, rule) => rule(text));
 }
+
+// The rules in contract order. Every SDK keeps this order.
+final List<String Function(String)> _rules = [
+  (t) => t.replaceAllMapped(_urlQuery, (m) => '${m[1]}${m[2]}'),
+  (t) => t.replaceAll(_bearer, '[token]'),
+  _replaceJwts,
+  (t) => t.replaceAll(_gtKey, '[token]'),
+  _replaceEmails,
+  (t) => t.replaceAll(_homeWindows, '~'),
+  (t) => t.replaceAll(_homeUnix, '~'),
+  (t) => t.replaceAll(_ipv4, '[ip]'),
+  (t) => t.replaceAll(_ipv6Full, '[ip]'),
+  (t) => t.replaceAllMapped(_ipv6Short, (m) => _digit.hasMatch(m[0]!) ? '[ip]' : m[0]!),
+  (t) => t.replaceAllMapped(_longRun, _tokenRun),
+  (t) => t.replaceAllMapped(_ipv6Mapped, (m) => m[0]!.contains('::') ? '[ip]' : m[0]!),
+  (t) => t.replaceAllMapped(_urlUserinfo, (m) => m[1]!),
+  (t) => t.replaceAllMapped(_urlQueryLast, (m) => '${m[1]}${m[2]}'),
+];
+
