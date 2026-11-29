@@ -71,26 +71,30 @@ String _replaceJwts(String text) {
 }
 final RegExp _gtKey = RegExp(r'\bgt_[A-Za-z0-9_]+');
 final RegExp _email = RegExp(r'(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}');
-// After each match another address may start right where it ended
-// (`a@b.com_c@d.com`, `a@b.com+c@d.com`), tried in place (contract 8).
+// Contract 8: an address glued right after an `[email]` (`a@b.com_c@d.com`
+// is `[email]_c@d.com` after the email rule) becomes `[email]` too, as many
+// times in a row as one is found. A pass after the long runs, so it never
+// takes text an earlier rule would have scrubbed differently; it starts only
+// at an `[email]`, so it is linear.
 final RegExp _emailAt = RegExp(r'[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}');
 
-String _replaceEmails(String text) {
+String _replaceGluedEmails(String text) {
   final out = StringBuffer();
   var copied = 0;
-  var from = 0;
-  while (from <= text.length) {
-    final found = _email.allMatches(text, from).iterator;
-    if (!found.moveNext()) break;
-    out
-      ..write(text.substring(copied, found.current.start))
-      ..write('[email]');
-    var end = found.current.end;
-    for (var glued = _emailAt.matchAsPrefix(text, end); glued != null; glued = _emailAt.matchAsPrefix(text, end)) {
-      out.write('[email]');
-      end = glued.end;
+  for (var at = text.indexOf('[email]'); at != -1; at = text.indexOf('[email]', at)) {
+    var end = at + 7;
+    var glued = 0;
+    for (var m = _emailAt.matchAsPrefix(text, end); m != null; m = _emailAt.matchAsPrefix(text, end)) {
+      glued++;
+      end = m.end;
     }
-    copied = from = end;
+    if (glued > 0) {
+      out
+        ..write(text.substring(copied, at))
+        ..write('[email]' * (glued + 1));
+      copied = end;
+    }
+    at = end;
   }
   if (copied == 0) return text;
   out.write(text.substring(copied));
@@ -176,13 +180,14 @@ final List<String Function(String)> _rules = [
   (t) => t.replaceAll(_bearer, '[token]'),
   _replaceJwts,
   (t) => t.replaceAll(_gtKey, '[token]'),
-  _replaceEmails,
+  (t) => t.replaceAll(_email, '[email]'),
   (t) => t.replaceAll(_homeWindows, '~'),
   (t) => t.replaceAll(_homeUnix, '~'),
   (t) => t.replaceAll(_ipv4, '[ip]'),
   (t) => t.replaceAll(_ipv6Full, '[ip]'),
   (t) => t.replaceAllMapped(_ipv6Short, (m) => _digit.hasMatch(m[0]!) ? '[ip]' : m[0]!),
   (t) => t.replaceAllMapped(_longRun, _tokenRun),
+  _replaceGluedEmails,
   (t) => t.replaceAllMapped(_ipv6Mapped, (m) => m[0]!.contains('::') ? '[ip]' : m[0]!),
   (t) => t.replaceAllMapped(_urlUserinfo, (m) => m[1]!),
   (t) => t.replaceAllMapped(_urlQueryLast, (m) => '${m[1]}${m[2]}'),
