@@ -1,5 +1,30 @@
 # Changelog
 
+## 0.2.1 - 2026-11-29
+
+### Changed
+
+- Scrub contract version 8 (it was version 6). Automatic captures are
+  scrubbed on the device with exactly the server's rules, checked against
+  the shared test cases:
+  - A run of 32 or more letters, digits and `+ / = _ -` becomes `[token]`
+    with or without a digit, unless it is a function name made of words in
+    a call or after `.` or `::`, or a file path (it starts with `/` or ends
+    in a file extension, and every folder is made of words under 32
+    characters). A digit-free secret, mixed case, base64 or words joined by
+    `_` or `-`, is caught, quoted or not. A long name with no call or
+    member place, a relative folder with no extension and a request path
+    after a host name now become `[token]` too: scrubbing wins on doubt.
+  - A URL is found wherever its scheme starts (`1.https://...`, a scheme
+    joined to letters outside ASCII), loses any `user:password@` up to the
+    last `@`, and its query and fragment no longer stop at `(` or `)`.
+  - IPv6 short forms become `[ip]`, including one that ends in an IPv4
+    address (`::ffff:1.2.3.4`).
+  - A Windows home folder is found after any character, and a home folder
+    name may be empty, as on the server.
+  - Every rule runs in time linear in its input; the tests scrub 35
+    adversarial 100,000 character lines, each within 3 seconds.
+
 ## 0.2.0 - 2026-11-19
 
 Identify needs a Ravensight server with `POST /identify` and `identify.salt`

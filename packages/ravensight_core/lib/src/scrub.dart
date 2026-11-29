@@ -1,30 +1,100 @@
 // The on-device scrub for automatic error captures: the same rules, in the
-// same order, as the server (docs/errors/CONTRACT.md, "Scrub"), checked
-// against the shared scrub-vectors.json (version 6).
+// same order, as the server (docs/errors/CONTRACT.md, "Scrub", and its
+// reference src/services/errorScrub.js), checked against the shared
+// scrub-vectors.json (contract version 8), timing cases included.
+//
+// In order:
+//  1. A URL loses any `user:password@` (up to the last `@` before the
+//     path), its query and its fragment. The scheme is the whole word before
+//     `://`, from a word boundary where ASCII letters, digits, `_`, `+`, `.`,
+//     `-` and every character outside ASCII are word characters (contract
+//     8), so `1.https://` and `éhttps://` are URLs too. A `(` or `)` does
+//     not end the query.
+//  2. `Bearer <token>`, a JWT-shaped string and a `gt_` key become `[token]`.
+//  3. An email address becomes `[email]`.
+//  4. `C:\Users\<name>`, `C:\Documents and Settings\<name>` (either slash,
+//     after any character), `/Users/<name>` and `/home/<name>` become `~`.
+//     The name is the whole folder, spaces included, and may be empty.
+//  5. IPv4, then IPv6 in full or compressed with `::` (when it has a digit
+//     or ends in an IPv4 address: `::1`, `fe80::1`, `::ffff:1.2.3.4`)
+//     become `[ip]`. Every boundary but the URL's is an ASCII word boundary.
+//  6. A run of 32 or more characters from `[A-Za-z0-9+/=_-]` becomes
+//     `[token]` unless it is a name or a path (contract 7). Scrubbing wins
+//     on doubt: the keep rules only narrow.
+//
+// Every rule is linear in its input: a pattern that starts with a repeated
+// class has a lookbehind for that class, so a match is tried only where a
+// run starts.
 
-final RegExp _urlQuery = RegExp(r'''(?<![a-z0-9+.-])([a-z][a-z0-9+.-]*://)(?:[^\s/?#@'"<>]*@)?([^\s?#'"<>]*)(?:[?#][^\s'"<>]*)?''', caseSensitive: false);
+final RegExp _urlQuery = RegExp(r'''(?<![A-Za-z0-9_+.\-\u0080-\uFFFF])([A-Za-z0-9_+.\-\u0080-\uFFFF]+://)(?:[^\s/?#'"<>]*@)?([^\s?#'"<>]*)(?:[?#][^\s'"<>]*)?''');
 final RegExp _bearer = RegExp(r'\bBearer\s+[A-Za-z0-9\-._~+/]+=*', caseSensitive: false);
 final RegExp _jwt = RegExp(r'\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]*');
 final RegExp _gtKey = RegExp(r'\bgt_[A-Za-z0-9_]+');
 final RegExp _email = RegExp(r'(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}');
-final RegExp _homeUnix = RegExp(r'''/(?:Users|home)/[^/\\'"<>:\r\n]+''');
-final RegExp _homeWindows = RegExp(r'''\b[A-Za-z]:[\\/](?:Users|Documents and Settings)[\\/][^/\\'"<>:\r\n]+''', caseSensitive: false);
+final RegExp _homeUnix = RegExp(r'''/(?:Users|home)/[^/\\'"<>:\r\n]*''');
+// No `\b` before the drive letter: `1C:\Users\ann` loses `ann` too.
+final RegExp _homeWindows = RegExp(r'''[A-Za-z]:[\\/](?:Users|Documents and Settings)[\\/][^/\\'"<>:\r\n]*''', caseSensitive: false);
 final RegExp _ipv4 = RegExp(r'\b(?:\d{1,3}\.){3}\d{1,3}\b');
 final RegExp _ipv6Full = RegExp(r'\b(?:[0-9a-f]{1,4}:){7}[0-9a-f]{1,4}\b', caseSensitive: false);
-final RegExp _ipv6Short = RegExp(r'(?:\b[0-9a-f]{1,4}(?::[0-9a-f]{1,4}){0,6})?::(?:[0-9a-f]{1,4}(?::[0-9a-f]{1,4}){0,6}\b)?', caseSensitive: false);
+final RegExp _ipv6Short = RegExp(r'(?:\b[0-9a-f]{1,4}(?::[0-9a-f]{1,4}){0,6})?::(?:[0-9a-f]{1,4}(?::[0-9a-f]{1,4}){0,6}\b)?(?::?\[ip\])?', caseSensitive: false);
 final RegExp _longRun = RegExp(r'(?<![A-Za-z0-9+/=_-])[A-Za-z0-9+/=_-]{32,}');
-final List<RegExp> _pathParts = [
+final RegExp _digit = RegExp(r'\d');
+
+// A word part: lowercase, CamelCase or an acronym of 1 to 6 capitals or
+// digits, always under 32 characters. Its digits are one run of at most 4
+// at its end, and an acronym with a capital and a digit is at most 3.
+final List<RegExp> _wordParts = [
   RegExp(r'^[a-z0-9]+$'),
   RegExp(r'^[A-Z][a-z0-9]*(?:[A-Z][a-z0-9]+)*$'),
   RegExp(r'^[A-Z0-9]{1,6}$'),
 ];
-final RegExp _digit = RegExp(r'\d');
+final RegExp _acronym = _wordParts[2];
+final RegExp _trailingNumber = RegExp(r'^[^0-9]*[0-9]{0,4}$');
+final RegExp _capital = RegExp(r'[A-Z]');
+final RegExp _separator = RegExp(r'[_-]');
+final RegExp _digitOrSlash = RegExp(r'[\d/]');
+const int _maxWord = 32;
+// A real extension: 1 to 6 letters or digits, then the end or a character
+// that cannot continue a run.
+final RegExp _extension = RegExp(r'^\.[A-Za-z0-9]{1,6}(?![A-Za-z0-9+/=_-])');
+// A combining mark right after the `(` fails closed: it is not a call.
+final RegExp _combiningMark = RegExp(r'^[\u0300-\u036F\u1AB0-\u1AFF\u1DC0-\u1DFF\u20D0-\u20FF\uFE20-\uFE2F]');
 
-bool _isPathWord(String piece) =>
-    piece.isEmpty || (piece.length < 32 && piece.split(RegExp(r'[_-]')).every((part) => part.isNotEmpty && _pathParts.any((p) => p.hasMatch(part))));
+bool _isWordPart(String part) =>
+    part.length < _maxWord &&
+    _wordParts.any((p) => p.hasMatch(part)) &&
+    _trailingNumber.hasMatch(part) &&
+    !(_acronym.hasMatch(part) && _capital.hasMatch(part) && _digit.hasMatch(part) && part.length > 3);
 
-/// True when a long run is a file path rather than a secret.
-bool isPath(String run) => run.contains('/') && run.split('/').every(_isPathWord);
+bool _isWords(String text) => text.split(_separator).every((part) => part.isEmpty || _isWordPart(part));
+
+// A path piece has no empty part (no doubled, leading or trailing `_` or `-`).
+bool _isPathWords(String text) => text.split(_separator).every(_isWordPart);
+
+bool _callAt(String after, int at) => after.length > at && after[at] == '(' && !_combiningMark.hasMatch(after.substring(at + 1));
+
+bool _readsAsCode(String before, String after) =>
+    _callAt(after, 0) || (after.startsWith(' ') && _callAt(after, 1)) || before.endsWith('.') || before == '::';
+
+bool _isName(String run, String before, String after) => !_digitOrSlash.hasMatch(run) && _isWords(run) && _readsAsCode(before, after);
+
+/// True when a long run is a file path rather than a secret: it has a `/`,
+/// every piece is empty or under 32 characters and made of words, and it
+/// starts with `/` or is followed by a real file extension (`after` is the
+/// text right after the run).
+bool isPath(String run, [String after = '']) =>
+    run.contains('/') &&
+    (run.startsWith('/') || _extension.hasMatch(after)) &&
+    run.split('/').every((piece) => piece.isEmpty || (piece.length < _maxWord && _isPathWords(piece)));
+
+String _tokenRun(Match m) {
+  final run = m[0]!;
+  final whole = m.input;
+  final before = whole.substring(m.start - 2 < 0 ? 0 : m.start - 2, m.start);
+  final afterEnd = m.end + 8 > whole.length ? whole.length : m.end + 8;
+  final after = whole.substring(m.end, afterEnd);
+  return _isName(run, before, after) || isPath(run, after) ? run : '[token]';
+}
 
 /// The scrubbed text. Idempotent: scrubbing twice changes nothing more.
 String scrubText(String value) {
@@ -39,6 +109,6 @@ String scrubText(String value) {
       .replaceAll(_homeUnix, '~')
       .replaceAll(_ipv4, '[ip]')
       .replaceAll(_ipv6Full, '[ip]')
-      .replaceAllMapped(_ipv6Short, (m) => _digit.hasMatch(m[0]!) ? '[ip]' : m[0]!)
-      .replaceAllMapped(_longRun, (m) => _digit.hasMatch(m[0]!) && !isPath(m[0]!) ? '[token]' : m[0]!);
+      .replaceAllMapped(_ipv6Short, (m) => _digit.hasMatch(m[0]!) || m[0]!.endsWith('[ip]') ? '[ip]' : m[0]!)
+      .replaceAllMapped(_longRun, _tokenRun);
 }
