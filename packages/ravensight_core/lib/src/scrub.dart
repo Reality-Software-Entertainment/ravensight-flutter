@@ -13,12 +13,13 @@
 //  4. `C:\Users\<name>`, `C:\Documents and Settings\<name>` (either slash,
 //     after any character), `/Users/<name>` and `/home/<name>` become `~`.
 //     The name is the whole folder, spaces included, and may be empty.
-//  5. IPv4, then IPv6 in full or compressed with `::` when it has a digit,
-//     then a short form ending in an IPv4 address (`::ffff:1.2.3.4`)
+//  5. IPv4, then IPv6 in full or compressed with `::` when it has a digit
 //     become `[ip]`. Every boundary is an ASCII word boundary.
 //  6. A run of 32 or more characters from `[A-Za-z0-9+/=_-]` becomes
 //     `[token]` unless it is a name or a path (contract 7). Scrubbing wins
 //     on doubt: the keep rules only narrow.
+//  6a. A short IPv6 form ending in an IPv4 address (`::ffff:1.2.3.4`)
+//     becomes `[ip]`, after the long runs so it never starts inside one.
 //  7. Last (contract 8): every `://` again, with the scheme the whole word
 //     before it (possibly empty), from a boundary where ASCII letters,
 //     digits, `_`, `+`, `.`, `-` and every character outside ASCII are word
@@ -33,11 +34,41 @@
 
 final RegExp _urlQuery = RegExp(r'''(?<![a-z0-9+.-])([a-z][a-z0-9+.-]*://)(?:[^\s/?#'"<>]*@)?([^\s?#'"<>]*)(?:[?#][^\s'"<>]*)?''', caseSensitive: false);
 // Contract 8's last URL passes, after the long runs, so they only ever
-// remove more than version 7 did. The scheme word may be empty.
-final RegExp _urlUserinfo = RegExp(r'''(?<![A-Za-z0-9_+.\-\u0080-\uFFFF])([A-Za-z0-9_+.\-\u0080-\uFFFF]*://)[^\s/?#'"<>]*@''');
-final RegExp _urlQueryLast = RegExp(r'''(?<![A-Za-z0-9_+.\-\u0080-\uFFFF])([A-Za-z0-9_+.\-\u0080-\uFFFF]*://)([^\s?#'"<>]*)(?:[?#][^\s'"<>]*)?''');
+// remove more than version 7 did. The scheme word may be empty; it never
+// holds whitespace, inside ASCII or out.
+final RegExp _urlUserinfo = RegExp(r'''(?<!(?:[A-Za-z0-9_+.\-]|(?!\s)[\u0080-\uFFFF]))((?:[A-Za-z0-9_+.\-]|(?!\s)[\u0080-\uFFFF])*://)[^\s/?#'"<>]*@''');
+final RegExp _urlQueryLast = RegExp(r'''(?<!(?:[A-Za-z0-9_+.\-]|(?!\s)[\u0080-\uFFFF]))((?:[A-Za-z0-9_+.\-]|(?!\s)[\u0080-\uFFFF])*://)([^\s?#'"<>]*)(?:[?#][^\s'"<>]*)?''');
 final RegExp _bearer = RegExp(r'\bBearer\s+[A-Za-z0-9\-._~+/]+=*', caseSensitive: false);
-final RegExp _jwt = RegExp(r'\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]*');
+// A JWT starts at `eyJ` after an ASCII word boundary. Version 7's pattern is
+// tried in place at each start; when it fails, the rest of that
+// [A-Za-z0-9_-] segment is skipped (every later start in it fails the same
+// way), so `-eyJ-eyJ-eyJ...` is linear (contract 8), with the same output.
+final RegExp _jwtStart = RegExp(r'\beyJ');
+final RegExp _jwtAt = RegExp(r'eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]*');
+final RegExp _segmentRest = RegExp(r'[A-Za-z0-9_-]*');
+
+String _replaceJwts(String text) {
+  final out = StringBuffer();
+  var copied = 0;
+  var from = 0;
+  while (from <= text.length) {
+    final starts = _jwtStart.allMatches(text, from).iterator;
+    if (!starts.moveNext()) break;
+    final found = starts.current.start;
+    final jwt = _jwtAt.matchAsPrefix(text, found);
+    if (jwt != null) {
+      out
+        ..write(text.substring(copied, found))
+        ..write('[token]');
+      copied = from = jwt.end;
+    } else {
+      from = _segmentRest.matchAsPrefix(text, found)!.end;
+    }
+  }
+  if (copied == 0) return text;
+  out.write(text.substring(copied));
+  return out.toString();
+}
 final RegExp _gtKey = RegExp(r'\bgt_[A-Za-z0-9_]+');
 final RegExp _email = RegExp(r'(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}');
 final RegExp _homeUnix = RegExp(r'''/(?:Users|home)/[^/\\'"<>:\r\n]*''');
@@ -111,10 +142,9 @@ String _tokenRun(Match m) {
 /// The scrubbed text. Idempotent: scrubbing twice changes nothing more.
 String scrubText(String value) {
   if (value.isEmpty) return value;
-  return value
-      .replaceAllMapped(_urlQuery, (m) => '${m[1]}${m[2]}')
-      .replaceAll(_bearer, '[token]')
-      .replaceAll(_jwt, '[token]')
+  return _replaceJwts(value
+          .replaceAllMapped(_urlQuery, (m) => '${m[1]}${m[2]}')
+          .replaceAll(_bearer, '[token]'))
       .replaceAll(_gtKey, '[token]')
       .replaceAll(_email, '[email]')
       .replaceAll(_homeWindows, '~')
@@ -122,8 +152,8 @@ String scrubText(String value) {
       .replaceAll(_ipv4, '[ip]')
       .replaceAll(_ipv6Full, '[ip]')
       .replaceAllMapped(_ipv6Short, (m) => _digit.hasMatch(m[0]!) ? '[ip]' : m[0]!)
-      .replaceAllMapped(_ipv6Mapped, (m) => m[0]!.contains('::') ? '[ip]' : m[0]!)
       .replaceAllMapped(_longRun, _tokenRun)
+      .replaceAllMapped(_ipv6Mapped, (m) => m[0]!.contains('::') ? '[ip]' : m[0]!)
       .replaceAllMapped(_urlUserinfo, (m) => m[1]!)
       .replaceAllMapped(_urlQueryLast, (m) => '${m[1]}${m[2]}');
 }

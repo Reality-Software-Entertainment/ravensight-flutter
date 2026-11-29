@@ -19,12 +19,17 @@
     and fragment no longer stop at `(` or `)`. A last pass, after every
     other rule, finds a URL wherever its scheme starts (`1.https://...`, a
     scheme joined to letters outside ASCII, a URL inside another URL's
-    path), so it only ever removes more.
+    path), so it only ever removes more. A space character is never part
+    of a scheme.
   - IPv6 short forms become `[ip]`, including one that ends in an IPv4
     address (`::ffff:1.2.3.4`).
+    That rule runs after the long-run rule, so it never starts inside a
+    secret and leaves part of it behind.
   - A Windows home folder is found after any character, and a home folder
     name may be empty, as on the server.
-  - Every rule runs in time linear in its input; the tests scrub 40
+  - JWT-shaped strings use the server's pattern, skipping a segment once
+    it fails there, so `-eyJ-eyJ-eyJ...` no longer takes quadratic time.
+  - Every rule runs in time linear in its input; the tests scrub 45
     adversarial 100,000 character lines, each within 3 seconds.
 
 ## 0.2.0 - 2026-11-19
