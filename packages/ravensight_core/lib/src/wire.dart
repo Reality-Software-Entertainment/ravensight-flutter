@@ -10,7 +10,7 @@ import 'dart:convert';
 
 import 'package:crypto/crypto.dart';
 
-const String sdkVersion = '0.2.0';
+const String sdkVersion = '0.2.1';
 const String sdkName = 'flutter';
 const String defaultApiUrl = 'https://api.ravensight.io';
 

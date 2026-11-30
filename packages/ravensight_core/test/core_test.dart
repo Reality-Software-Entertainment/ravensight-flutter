@@ -129,13 +129,38 @@ void main() {
       }
     });
 
-    test('scrub vectors (version 6) and idempotence', () {
+    test('scrub vectors (version 8) and idempotence', () {
       final scrub = fixture('scrub-vectors.json');
-      expect(scrub['version'], 6);
-      for (final v in scrub['cases'] as List) {
+      expect(scrub['version'], 8);
+      final cases = scrub['cases'] as List;
+      expect(cases.length, 132);
+      final failed = <String>[];
+      for (final v in cases) {
+        final c = v as Map<String, dynamic>;
+        final once = scrubText(c['in'] as String);
+        if (once != c['out'] || scrubText(once) != once) failed.add(c['name'] as String);
+      }
+      expect(failed, isEmpty);
+      for (final v in cases) {
         final c = v as Map<String, dynamic>;
         expect(scrubText(c['in'] as String), c['out'], reason: c['name'] as String);
         expect(scrubText(c['out'] as String), c['out'], reason: '${c['name']} twice');
+      }
+    });
+
+    test('scrub timing cases: every rule is linear (contract 8)', () {
+      final timing = fixture('scrub-vectors.json')['timing'] as Map<String, dynamic>;
+      final length = timing['length'] as int;
+      final maxMs = timing['max_ms'] as int;
+      final cases = timing['cases'] as List;
+      expect(cases.length, 51);
+      for (final v in cases) {
+        final c = v as Map<String, dynamic>;
+        final repeat = c['repeat'] as String;
+        final input = (c['prefix'] as String) + repeat * ((length + repeat.length - 1) ~/ repeat.length) + (c['suffix'] as String);
+        final watch = Stopwatch()..start();
+        scrubText(input);
+        expect(watch.elapsedMilliseconds, lessThan(maxMs), reason: c['name'] as String);
       }
     });
   });
@@ -208,7 +233,7 @@ void main() {
       expect(w.requests.first.url, 'https://api.test/api/v1/settings');
       final session = jsonDecode(utf8.decode(w.requests[1].body!)) as Map<String, dynamic>;
       expect(session['platform'], 'android');
-      expect(session['sdk'], 'flutter/0.2.0');
+      expect(session['sdk'], 'flutter/0.2.1');
       expect(session['device'], {'model': 'Pixel 7', 'osVersion': '14'});
       expect(RegExp(r'^[0-9a-f]{32}-android$').hasMatch(session['deviceId'] as String), isTrue);
       expect(w.names, ['game_started']);

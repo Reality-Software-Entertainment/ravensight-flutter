@@ -109,8 +109,9 @@ session starts.
 
 With `captureErrors` on (the default), Flutter framework errors and uncaught
 errors are captured, after the handlers your app already has, which still
-run exactly as before. Captures are scrubbed on the device first (emails,
-tokens, keys, addresses, home folders, URL queries), capped at 30 a
+run exactly as before. Captures are scrubbed on the device first, with the
+server's rules (emails, tokens, keys and long random strings, IP addresses,
+home folders, URL queries and fragments), capped at 30 a
 session, 3 for one error and 6 a minute, and sent only while the game's
 error capture switch is on. There is no log trail.
 

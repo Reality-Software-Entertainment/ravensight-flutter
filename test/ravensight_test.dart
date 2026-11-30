@@ -60,7 +60,7 @@ void main() {
     expect(microsFromRevenue(0.0015), '1500');
     expect(microsFromDecimalString('1.23456789'), '1234568');
     expect(adFormatFrom('INTER'), 'interstitial');
-    expect(sdkVersion, '0.2.0');
+    expect(sdkVersion, '0.2.1');
   });
 
   test('an ad the server would flag is refused locally', () {
