@@ -94,6 +94,7 @@ The key is publishable: it ships inside your build.
 | `on(listener)` | The SDK's events; returns an unsubscribe function. |
 | `setPlaytestTimeHandler(handler, unscaledTimeStops:)`, `playtestTimeScale` | Let a Ravensight playtest pause your game between decisions. See "Playtest pause hook". |
 | `setPlaytestViewProvider(provider)` | Opt-in: give a playtest your game's camera and player in 3D. See "3D view for the playtest". |
+| `setPlaytestFrameProvider(provider)` | Opt-in: let a playtest see your game through frames it takes itself. See "Game frames for the playtest". |
 
 ## Delivery
 
@@ -289,6 +290,51 @@ Ravensight.setPlaytestViewProvider(() {
 - Your provider is called only when the playtest on the same machine that
   launched the game asks for it, never on its own. The view never leaves
   that machine and is never sent to Ravensight. Pass null to remove it.
+
+### Game frames for the playtest
+
+The playtest has to see your game. It can take a screenshot of the window,
+but on some systems that needs a permission the person running the
+playtest may not have given. A desktop game can hand the playtest its own
+frames instead: register a frame provider before `init`, together with the
+time handler above (frames are offered only when both are set).
+
+The provider returns a `PlaytestFrame` (the PNG's width and height in
+pixels and its bytes) or null when there is no frame. It may return a
+`Future`. Wrap your game in a `RepaintBoundary` with a key and capture it:
+
+```dart
+import 'dart:ui' as ui;
+import 'package:flutter/rendering.dart';
+
+final gameKey = GlobalKey();
+// ... RepaintBoundary(key: gameKey, child: MyGame()) ...
+
+Ravensight.setPlaytestFrameProvider(() async {
+  final context = gameKey.currentContext;
+  final boundary = context?.findRenderObject() as RenderRepaintBoundary?;
+  if (context == null || boundary == null) return null;
+  final image = await boundary.toImage(pixelRatio: View.of(context).devicePixelRatio);
+  final png = await image.toByteData(format: ui.ImageByteFormat.png);
+  final frame = png == null ? null : PlaytestFrame(width: image.width, height: image.height, png: png.buffer.asUint8List());
+  image.dispose();
+  return frame;
+});
+```
+
+- Send the whole game area at its pixel size, as the player sees it. With
+  the device pixel ratio above, a 640 by 360 window on a high density
+  display gives 1280 by 720.
+- Your game keeps drawing while the playtest holds it paused, so frames
+  work while paused, and taking one does not run game time or change the
+  pause.
+- The SDK sends no frame when the provider returns null, throws, gives a
+  side outside 1 to 16,384 pixels, no bytes or more than 16,777,216 bytes,
+  or has not answered within 2,000 ms. An answer after that is ignored.
+- Your provider is called only when the playtest on the same machine that
+  launched the game asks for a frame. The frames go to it over the same
+  local channel, in pieces of 36,864 bytes, and are never sent to
+  Ravensight. Pass null to remove it.
 
 ## Privacy
 

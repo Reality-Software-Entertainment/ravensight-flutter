@@ -16,7 +16,7 @@ String platformName() => Platform.operatingSystem;
 
 /// The playtest pause hook's channel, when the playtest runner launched
 /// this desktop game with its variables set; else null and nothing opens.
-RsPlaytestChannel? startPlaytestControl({required bool switchedOff, bool Function(double scale)? handler, bool unscaledTimeStops = false, PlaytestViewProvider? viewProvider}) =>
+RsPlaytestChannel? startPlaytestControl({required bool switchedOff, bool Function(double scale)? handler, bool unscaledTimeStops = false, PlaytestViewProvider? viewProvider, PlaytestFrameProvider? frameProvider}) =>
     PlaytestSocketChannel.start(
       sdk: 'flutter',
       sdkVersion: sdkVersion,
@@ -25,6 +25,7 @@ RsPlaytestChannel? startPlaytestControl({required bool switchedOff, bool Functio
       handler: handler,
       unscaledTimeStops: unscaledTimeStops,
       viewProvider: viewProvider,
+      frameProvider: frameProvider,
     );
 
 /// The OS name in the device id.

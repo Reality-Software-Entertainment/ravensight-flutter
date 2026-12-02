@@ -32,6 +32,17 @@
   only by the playtest on the same machine that launched the game; nothing
   is sent to Ravensight. Checked against the `view3d` section of the shared
   pause hook vectors.
+- Pause hook: game frames for the playtest.
+  `Ravensight.setPlaytestFrameProvider` registers a function that returns
+  the game's current frame as a `PlaytestFrame` (the PNG's width, height
+  and bytes) or null, at once or as a `Future`, for example from a
+  `RepaintBoundary`. With a time handler the hello offers `frame`, and the
+  playtest sees the game through those frames, sent in pieces of 36,864
+  bytes, so it needs no screen capture permission. A provider that gives
+  nothing, throws, gives an image over the limits or nothing within 2,000
+  ms answers no frame. Read only by the playtest on the same machine that
+  launched the game; nothing is sent to Ravensight. Checked against the
+  `frame` section of the shared pause hook vectors.
 
 ## 0.2.1 - 2026-11-29
 

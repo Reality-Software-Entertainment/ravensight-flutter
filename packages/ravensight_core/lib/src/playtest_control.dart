@@ -11,8 +11,10 @@
 // RAVENSIGHT_PLAYTEST_RUN_ID set, on a desktop platform. A player's build
 // never has them. It sends nothing to Ravensight, and the nonce is never
 // sent, logged or written anywhere.
+import 'dart:async';
 import 'dart:convert';
 import 'dart:math';
+import 'dart:typed_data';
 
 import 'package:crypto/crypto.dart';
 
@@ -147,11 +149,42 @@ typedef PlaytestViewProvider = Map<String, Object?>? Function();
 /// The hello's capabilities with the 3D view (contract section 9, vectors
 /// view3d.hello): `view3d` after `state` only when the game can answer it
 /// and the hello's pause_mode is not `none` (a `none` hello lists nothing).
-List<String> playtestHelloCapabilities(Map mode, {required bool view3d}) {
+///
+/// With [frame] the list ends with `frame` (contract section 11, vectors
+/// frame.hello), after `view3d` when that is listed.
+List<String> playtestHelloCapabilities(Map mode, {required bool view3d, bool frame = false}) {
   final caps = List<String>.of((mode['capabilities'] as List? ?? const []).cast<String>());
-  if (mode['pause_mode'] == 'none' || !view3d) return caps;
-  return caps..add('view3d');
+  if (mode['pause_mode'] == 'none') return caps;
+  if (view3d) caps.add('view3d');
+  if (frame) caps.add('frame');
+  return caps;
 }
+
+/// Game frames' limits (contract section 11, vectors frame.limits).
+const int playtestFrameChunkBytes = 36864;
+const int playtestFrameMaxBytes = 16777216;
+const int playtestFrameMaxSide = 16384;
+const double playtestFrameCaptureGuardMs = 2000;
+
+/// One frame of the game for the playtest (contract section 11): the PNG's
+/// own [width] and [height] in pixels and its bytes.
+class PlaytestFrame {
+  const PlaytestFrame({required this.width, required this.height, required this.png});
+  final int width;
+  final int height;
+  final List<int> png;
+
+  /// Sides of 1 to 16,384 pixels and 1 to 16,777,216 bytes.
+  bool get inLimits =>
+      width >= 1 && width <= playtestFrameMaxSide && height >= 1 && height <= playtestFrameMaxSide && png.isNotEmpty && png.length <= playtestFrameMaxBytes;
+}
+
+/// A game's frame provider (contract section 11). It returns the whole
+/// drawable area of the game, at its pixel size, as a PNG, or null when it
+/// has no frame. It may answer at once or with a Future (Flutter's
+/// `RenderRepaintBoundary.toImage` and `Image.toByteData` are both
+/// asynchronous); the SDK waits at most 2,000 ms of real time.
+typedef PlaytestFrameProvider = FutureOr<PlaytestFrame?> Function();
 
 /// Rounded to 3 decimals, half away from zero, never -0.
 double _round3(double value) {
@@ -253,6 +286,21 @@ Map<String, Object?>? encodePlaytestView3d(Object? raw) {
   return out;
 }
 
+class _Capture {
+  _Capture(this.id, this.startReal);
+  final int id;
+  final double startReal;
+  bool open = true;
+  bool delivered = false;
+  PlaytestFrame? image;
+
+  void deliver(PlaytestFrame? value) {
+    if (!open || delivered) return;
+    delivered = true;
+    image = value;
+  }
+}
+
 class _Advance {
   _Advance(this.id, this.ms, this.timeout, this.startClock, this.startReal, this.guard);
   final int id;
@@ -272,8 +320,13 @@ class _Advance {
 /// [view], when set, is the game's 3D view provider (contract section 9): a
 /// `state` request with `view3d: true` adds its encoded answer, or null when
 /// it returns nothing, throws or cannot be sent.
+///
+/// [frameProvider], when set, is the game's frame provider (contract section
+/// 11): a `frame` capture is deferred like `advance` until the provider
+/// answers or the 2,000 ms capture guard runs out; chunks answer at once.
+/// Without one `frame` is an unknown method.
 class PlaytestTimeCore {
-  PlaytestTimeCore({double initialScale = 1.0, this.apply, this.view})
+  PlaytestTimeCore({double initialScale = 1.0, this.apply, this.view, this.frameProvider})
       : scale = initialScale,
         initialScale = initialScale;
 
@@ -282,6 +335,17 @@ class PlaytestTimeCore {
 
   /// The game's 3D view provider, or null (no view offered).
   PlaytestViewProvider? view;
+
+  /// The game's frame provider, or null (no frames offered).
+  PlaytestFrameProvider? frameProvider;
+  _Capture? _capture;
+  Uint8List? _framePng;
+  int _frameWidth = 0;
+  int _frameHeight = 0;
+  int _frameId = 0;
+
+  /// The id of the frame kept for chunks, 0 before the first capture.
+  int get currentFrameId => _frameId;
   final double initialScale;
   bool paused = false;
   double scale;
@@ -293,7 +357,7 @@ class PlaytestTimeCore {
   _Advance? _advance;
   final List<Map<String, Object?>> _out = [];
 
-  bool get busy => _advance != null;
+  bool get busy => _advance != null || _capture != null;
 
   /// The scale the game should run at now: 0 paused.
   double get engineScale => paused ? 0.0 : scale;
@@ -412,9 +476,83 @@ class PlaytestTimeCore {
           result['view3d'] = encoded;
         }
         return {'jsonrpc': '2.0', 'id': id, 'result': result};
+      case 'frame':
+        // Game frames (section 11): only from a game with a frame provider.
+        if (frameProvider == null) return _error(id, -32601, 'unknown method');
+        return _handleFrame(id, params);
       default:
         return _error(id, -32601, 'unknown method');
     }
+  }
+
+  // {id, offset, data} of the current frame from [offset] (width, height and bytes too for a capture).
+  Map<String, Object?> _frameChunk(int offset, bool withSize) {
+    final png = _framePng!;
+    final f = <String, Object?>{'id': _frameId};
+    if (withSize) {
+      f['width'] = _frameWidth;
+      f['height'] = _frameHeight;
+      f['bytes'] = png.length;
+    }
+    f['offset'] = offset;
+    f['data'] = base64Encode(Uint8List.sublistView(png, offset, min(png.length, offset + playtestFrameChunkBytes)));
+    return f;
+  }
+
+  // A capture's answer: a frame in limits becomes the current one, anything else is frame null and changes nothing.
+  Map<String, Object?> _captureAnswer(int id, PlaytestFrame? image) {
+    final result = state();
+    var kept = false;
+    try {
+      if (image != null && image.inLimits) {
+        _framePng = Uint8List.fromList(image.png);
+        _frameWidth = image.width;
+        _frameHeight = image.height;
+        _frameId += 1;
+        kept = true;
+      }
+    } catch (_) {
+      kept = false;
+    }
+    result['frame'] = kept ? _frameChunk(0, true) : null;
+    return {'jsonrpc': '2.0', 'id': id, 'result': result};
+  }
+
+  void _finishCapture(PlaytestFrame? image) {
+    final done = _capture!;
+    _capture = null;
+    done.open = false;
+    _out.add(_captureAnswer(done.id, image));
+  }
+
+  Map<String, Object?>? _handleFrame(int id, Map params) {
+    final hasId = params.containsKey('id');
+    final hasOffset = params.containsKey('offset');
+    if (hasId || hasOffset) {
+      // Integers only: an integral float is an integer (section 3), 1.5 or "1" is not.
+      final n = playtestInt(params['id']);
+      final k = playtestInt(params['offset']);
+      final png = _framePng;
+      if (!hasId || !hasOffset || n == null || k == null || _frameId == 0 || png == null || n != _frameId || k < 0 || k >= png.length) {
+        return _error(id, -32602, 'id must be the current frame and offset inside it');
+      }
+      if (paused && _watchdogAt >= 0) _arm(_timeoutMs);
+      final result = state()..['frame'] = _frameChunk(k, false);
+      return {'jsonrpc': '2.0', 'id': id, 'result': result};
+    }
+    if (paused && _watchdogAt >= 0) _arm(_timeoutMs);
+    final FutureOr<PlaytestFrame?> raw;
+    try {
+      raw = frameProvider!();
+    } catch (_) {
+      return _captureAnswer(id, null);
+    }
+    if (raw is! Future<PlaytestFrame?>) return _captureAnswer(id, raw);
+    // Later: held like advance until the Future completes or the guard runs out (checked each frame).
+    final capture = _Capture(id, _realNow);
+    raw.then(capture.deliver, onError: (Object _) => capture.deliver(null));
+    _capture = capture;
+    return null;
   }
 
   void _finishAdvance(bool cutShort) {
@@ -440,7 +578,17 @@ class PlaytestTimeCore {
       } else if (_realNow - adv.startReal >= adv.guard) {
         _finishAdvance(true);
       }
-    } else if (paused && _watchdogAt >= 0 && _realNow >= _watchdogAt) {
+      return;
+    }
+    final capture = _capture;
+    if (capture != null) {
+      if (capture.delivered) {
+        _finishCapture(capture.image);
+      } else if (_realNow - capture.startReal >= playtestFrameCaptureGuardMs) {
+        _finishCapture(null);
+      }
+    }
+    if (paused && _watchdogAt >= 0 && _realNow >= _watchdogAt) {
       // Never left paused: a refusing handler still loses the pause.
       final refused = _forceRun(scale);
       _watchdogAt = -1;
@@ -455,6 +603,8 @@ class PlaytestTimeCore {
   /// The runner is gone: the game's own clock comes back.
   void disconnectRunner() {
     _advance = null;
+    _capture?.open = false;
+    _capture = null;
     _watchdogAt = -1;
     _forceRun(initialScale);
   }
@@ -624,6 +774,9 @@ abstract class RsPlaytestChannel {
   /// Registers (or replaces, or with null clears) the game's 3D view provider.
   void setViewProvider(PlaytestViewProvider? provider);
 
+  /// Registers (or replaces, or with null clears) the game's frame provider.
+  void setFrameProvider(PlaytestFrameProvider? provider);
+
   /// One engine frame happened (Flutter's frame callback).
   void engineFrame();
 
@@ -646,7 +799,7 @@ Map<String, Object?> playtestHelloMode({required bool hasHandler, required bool 
 /// The hello's game fields for a code first SDK: full capabilities only
 /// when the game registered a handler, else none (the runner then plays the
 /// game exactly as before). With a handler and [hasView] the capabilities
-/// end with `view3d`.
+/// include `view3d`, and with [hasFrame] they end with `frame`.
 Map<String, Object?> playtestHelloInfo({
   required String sdk,
   required String sdkVersion,
@@ -654,6 +807,7 @@ Map<String, Object?> playtestHelloInfo({
   required bool hasHandler,
   required bool unscaledTimeStops,
   bool hasView = false,
+  bool hasFrame = false,
 }) {
   final mode = playtestHelloMode(hasHandler: hasHandler, unscaledTimeStops: unscaledTimeStops);
   return {
@@ -661,6 +815,6 @@ Map<String, Object?> playtestHelloInfo({
     'sdk_version': sdkVersion,
     'engine': engine,
     ...mode,
-    'capabilities': playtestHelloCapabilities(mode, view3d: hasView),
+    'capabilities': playtestHelloCapabilities(mode, view3d: hasView, frame: hasFrame),
   };
 }

@@ -20,7 +20,7 @@ import 'package:ravensight_core/ravensight_core.dart';
 
 import 'src/platform/platform.dart' as platform;
 
-export 'package:ravensight_core/ravensight_core.dart' show PlaytestViewProvider, RsListener, scrubText, microsFromDecimalString, microsFromRevenue, adFormatFrom, adFormats, adResults, sdkVersion;
+export 'package:ravensight_core/ravensight_core.dart' show PlaytestFrame, PlaytestFrameProvider, PlaytestViewProvider, RsListener, scrubText, microsFromDecimalString, microsFromRevenue, adFormatFrom, adFormats, adResults, sdkVersion;
 
 /// The player's consent model.
 enum RavensightConsent {
@@ -59,6 +59,7 @@ class Ravensight {
   static bool Function(double scale)? _playtestHandler;
   static bool _playtestUnscaledStops = false;
   static PlaytestViewProvider? _playtestViewProvider;
+  static PlaytestFrameProvider? _playtestFrameProvider;
 
   /// How long a quit waits for the last batch.
   static const Duration quitTimeout = Duration(milliseconds: 1500);
@@ -175,6 +176,7 @@ class Ravensight {
       handler: _playtestHandler,
       unscaledTimeStops: _playtestUnscaledStops,
       viewProvider: _playtestViewProvider,
+      frameProvider: _playtestFrameProvider,
     );
     if (channel == null) return;
     _playtest = channel;
@@ -229,6 +231,37 @@ class Ravensight {
   static void setPlaytestViewProvider(PlaytestViewProvider? provider) {
     _playtestViewProvider = provider;
     _playtest?.setViewProvider(provider);
+  }
+
+  /// Opt-in: lets a playtest see the game through frames the game takes
+  /// itself, so the playtest needs no permission to capture the screen.
+  /// [provider] returns the whole drawable area, at its pixel size, as a
+  /// PNG ([PlaytestFrame] with the PNG's width, height and bytes), or null
+  /// when there is no frame. It may return a Future. With a
+  /// [RepaintBoundary] around the game:
+  ///
+  /// ```dart
+  /// Ravensight.setPlaytestFrameProvider(() async {
+  ///   final boundary = gameKey.currentContext?.findRenderObject() as RenderRepaintBoundary?;
+  ///   if (boundary == null) return null;
+  ///   final image = await boundary.toImage(pixelRatio: View.of(gameKey.currentContext!).devicePixelRatio);
+  ///   final png = await image.toByteData(format: ui.ImageByteFormat.png);
+  ///   final frame = png == null ? null : PlaytestFrame(width: image.width, height: image.height, png: png.buffer.asUint8List());
+  ///   image.dispose();
+  ///   return frame;
+  /// });
+  /// ```
+  ///
+  /// The SDK sends no frame when the provider gives nothing, throws, gives
+  /// a side outside 1 to 16,384 pixels or more than 16,777,216 bytes, or
+  /// has not answered within 2,000 ms. Register it before [init], together
+  /// with [setPlaytestTimeHandler]: the playtest is offered frames only
+  /// when both are set. It is called only when the local playtest runner
+  /// that launched the game asks; nothing is sent to Ravensight. Pass null
+  /// to remove it.
+  static void setPlaytestFrameProvider(PlaytestFrameProvider? provider) {
+    _playtestFrameProvider = provider;
+    _playtest?.setFrameProvider(provider);
   }
 
   static void _log(String level, String message) {
@@ -572,5 +605,6 @@ class Ravensight {
     _playtestHandler = null;
     _playtestUnscaledStops = false;
     _playtestViewProvider = null;
+    _playtestFrameProvider = null;
   }
 }
