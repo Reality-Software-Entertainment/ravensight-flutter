@@ -20,7 +20,7 @@ import 'package:ravensight_core/ravensight_core.dart';
 
 import 'src/platform/platform.dart' as platform;
 
-export 'package:ravensight_core/ravensight_core.dart' show RsListener, scrubText, microsFromDecimalString, microsFromRevenue, adFormatFrom, adFormats, adResults, sdkVersion;
+export 'package:ravensight_core/ravensight_core.dart' show PlaytestViewProvider, RsListener, scrubText, microsFromDecimalString, microsFromRevenue, adFormatFrom, adFormats, adResults, sdkVersion;
 
 /// The player's consent model.
 enum RavensightConsent {
@@ -58,6 +58,7 @@ class Ravensight {
   static bool _playtestChecked = false;
   static bool Function(double scale)? _playtestHandler;
   static bool _playtestUnscaledStops = false;
+  static PlaytestViewProvider? _playtestViewProvider;
 
   /// How long a quit waits for the last batch.
   static const Duration quitTimeout = Duration(milliseconds: 1500);
@@ -169,7 +170,12 @@ class Ravensight {
   static void _startPlaytestControl(bool enabled) {
     if (_playtestChecked) return;
     _playtestChecked = true;
-    final channel = platform.startPlaytestControl(switchedOff: !enabled, handler: _playtestHandler, unscaledTimeStops: _playtestUnscaledStops);
+    final channel = platform.startPlaytestControl(
+      switchedOff: !enabled,
+      handler: _playtestHandler,
+      unscaledTimeStops: _playtestUnscaledStops,
+      viewProvider: _playtestViewProvider,
+    );
     if (channel == null) return;
     _playtest = channel;
     WidgetsFlutterBinding.ensureInitialized();
@@ -196,6 +202,33 @@ class Ravensight {
     _playtestHandler = handler;
     _playtestUnscaledStops = unscaledTimeStops;
     _playtest?.setHandler(handler, unscaledTimeStops: unscaledTimeStops);
+  }
+
+  /// Opt-in: gives a playtest the game's 3D view, so it can spot a player
+  /// stuck on the level or fallen out of the world, a camera inside a wall
+  /// or upside down, and moves that get nowhere. [provider] returns the
+  /// view right now as a plain map in metres with Y up, or null when there
+  /// is no 3D view (a menu, a loading screen):
+  ///
+  /// ```dart
+  /// Ravensight.setPlaytestViewProvider(() => {
+  ///   'camera': {'position': [0, 1.7, 4], 'forward': [0, 0, -1], 'up': [0, 1, 0], 'obstructed': false},
+  ///   'player': {'name': 'Player', 'position': [0, 0.9, 4], 'velocity': [0, 0, -3.5], 'grounded': true, 'against_wall': false},
+  ///   'world': {'min': [-30, -1, -30], 'max': [30, 12, 30]},
+  ///   'game_paused': false,
+  /// });
+  /// ```
+  ///
+  /// `player`, `world` and `camera.obstructed_by` are optional. The SDK
+  /// checks, rounds and caps the view before it is sent, and a provider
+  /// that throws answers no view. Register it before [init], together with
+  /// [setPlaytestTimeHandler]: the playtest is offered the view only when
+  /// both are set. It is called only when the local playtest runner that
+  /// launched the game asks; nothing is sent to Ravensight. Pass null to
+  /// remove it.
+  static void setPlaytestViewProvider(PlaytestViewProvider? provider) {
+    _playtestViewProvider = provider;
+    _playtest?.setViewProvider(provider);
   }
 
   static void _log(String level, String message) {
@@ -538,5 +571,6 @@ class Ravensight {
     _playtestChecked = false;
     _playtestHandler = null;
     _playtestUnscaledStops = false;
+    _playtestViewProvider = null;
   }
 }

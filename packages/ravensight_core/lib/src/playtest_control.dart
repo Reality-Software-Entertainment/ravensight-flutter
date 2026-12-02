@@ -118,6 +118,141 @@ bool shouldActivatePlaytestControl(Map<String, String> env, {required String pla
   return parsePlaytestControl(env['RAVENSIGHT_PLAYTEST_CONTROL']) != null;
 }
 
+/// The 3D view's limits (contract section 9, vectors view3d.limits).
+const int playtestView3dMaxBytes = 4096;
+const int playtestView3dMaxNameChars = 64;
+const double playtestView3dMaxAbs = 1000000;
+const double playtestView3dMinDirectionLength = 0.000001;
+const int playtestView3dDecimals = 3;
+
+/// A game's 3D view provider (contract section 9). It returns the view the
+/// player sees right now as a plain map with the wire's keys, in metres
+/// with Y up, or null when there is no 3D view right now:
+///
+/// ```dart
+/// {
+///   'camera': {'position': [x, y, z], 'forward': [x, y, z], 'up': [x, y, z],
+///              'obstructed': false, 'obstructed_by': 'Wall_03' /* optional */},
+///   'player': {'name': 'Player', 'position': [x, y, z], 'velocity': [x, y, z],
+///              'grounded': true, 'against_wall': false},          // optional
+///   'world': {'min': [x, y, z], 'max': [x, y, z]},              // optional
+///   'game_paused': false,
+/// }
+/// ```
+///
+/// Vectors are lists of three numbers. The SDK checks, rounds and caps the
+/// view before it is sent ([encodePlaytestView3d]).
+typedef PlaytestViewProvider = Map<String, Object?>? Function();
+
+/// The hello's capabilities with the 3D view (contract section 9, vectors
+/// view3d.hello): `view3d` after `state` only when the game can answer it
+/// and the hello's pause_mode is not `none` (a `none` hello lists nothing).
+List<String> playtestHelloCapabilities(Map mode, {required bool view3d}) {
+  final caps = List<String>.of((mode['capabilities'] as List? ?? const []).cast<String>());
+  if (mode['pause_mode'] == 'none' || !view3d) return caps;
+  return caps..add('view3d');
+}
+
+/// Rounded to 3 decimals, half away from zero, never -0.
+double _round3(double value) {
+  final r = value.sign * (value.abs() * 1000).round() / 1000;
+  return r == 0 ? 0.0 : r;
+}
+
+// Vectors spell NaN and the infinities as strings inside a view.
+Object? _numberOf(Object? value) => value == 'NaN'
+    ? double.nan
+    : value == 'Infinity'
+        ? double.infinity
+        : value == '-Infinity'
+            ? double.negativeInfinity
+            : value;
+
+final RegExp _nameControl = RegExp('[\\u0000-\\u001f\\u007f]');
+
+/// What the SDK sends for the view the game gave (contract section 9, "What
+/// an SDK sends"; vectors view3d.encode), or null when there is none to
+/// send: no camera, a number that is not finite or above 1,000,000 in size,
+/// a vector that is not 3 numbers, a direction shorter than 0.000001, or
+/// more than 4,096 bytes as JSON. Directions are scaled to unit length,
+/// numbers rounded to 3 decimals, names lose control characters and are cut
+/// to 64 characters; an empty player name is `player`, an empty or
+/// unobstructed `obstructed_by` and a `world` with min above max are left out.
+Map<String, Object?>? encodePlaytestView3d(Object? raw) {
+  if (raw is! Map) return null;
+  final c = raw['camera'];
+  if (c is! Map) return null;
+  var bad = false;
+  List<double> vec(Object? value) {
+    if (value is! List || value.length != 3) {
+      bad = true;
+      return const [0.0, 0.0, 0.0];
+    }
+    final out = <double>[];
+    for (final item in value) {
+      final n = _numberOf(item);
+      if (n is! num || !n.isFinite || n.abs() > playtestView3dMaxAbs) {
+        bad = true;
+        out.add(0.0);
+      } else {
+        out.add(n.toDouble());
+      }
+    }
+    return out;
+  }
+
+  List<double> rounded(Object? value) => vec(value).map(_round3).toList();
+  List<double> unit(Object? value) {
+    final v = vec(value);
+    final length = sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
+    if (bad || !(length >= playtestView3dMinDirectionLength)) {
+      bad = true;
+      return const [0.0, 0.0, 0.0];
+    }
+    return v.map((n) => _round3(n / length)).toList();
+  }
+
+  String name(Object? value) {
+    final text = value == null ? '' : (value is String ? value : value.toString());
+    final clean = text.replaceAll(_nameControl, '');
+    final runes = clean.runes;
+    return runes.length <= playtestView3dMaxNameChars ? clean : String.fromCharCodes(runes.take(playtestView3dMaxNameChars));
+  }
+
+  final camera = <String, Object?>{
+    'position': rounded(c['position']),
+    'forward': unit(c['forward']),
+    'up': unit(c['up']),
+    'obstructed': c['obstructed'] == true,
+  };
+  if (camera['obstructed'] == true) {
+    final by = name(c['obstructed_by']);
+    if (by.isNotEmpty) camera['obstructed_by'] = by;
+  }
+  final out = <String, Object?>{'camera': camera};
+  final p = raw['player'];
+  if (p is Map) {
+    final n = name(p['name']);
+    out['player'] = {
+      'name': n.isEmpty ? 'player' : n,
+      'position': rounded(p['position']),
+      'velocity': rounded(p['velocity']),
+      'grounded': p['grounded'] == true,
+      'against_wall': p['against_wall'] == true,
+    };
+  }
+  final w = raw['world'];
+  if (w is Map) {
+    final min = rounded(w['min']);
+    final max = rounded(w['max']);
+    if (min[0] <= max[0] && min[1] <= max[1] && min[2] <= max[2]) out['world'] = {'min': min, 'max': max};
+  }
+  out['game_paused'] = raw['game_paused'] == true;
+  if (bad) return null;
+  if (utf8.encode(jsonEncode(out)).length > playtestView3dMaxBytes) return null;
+  return out;
+}
+
 class _Advance {
   _Advance(this.id, this.ms, this.timeout, this.startClock, this.startReal, this.guard);
   final int id;
@@ -133,13 +268,20 @@ class _Advance {
 /// refuse it; without one the scale is only a value the game reads. A
 /// refused runner request changes nothing, but the watchdog and a lost
 /// runner end the pause whatever [apply] answers.
+///
+/// [view], when set, is the game's 3D view provider (contract section 9): a
+/// `state` request with `view3d: true` adds its encoded answer, or null when
+/// it returns nothing, throws or cannot be sent.
 class PlaytestTimeCore {
-  PlaytestTimeCore({double initialScale = 1.0, this.apply})
+  PlaytestTimeCore({double initialScale = 1.0, this.apply, this.view})
       : scale = initialScale,
         initialScale = initialScale;
 
   /// The game's handler, or null. Settable so a game can register late.
   bool Function(double scale)? apply;
+
+  /// The game's 3D view provider, or null (no view offered).
+  PlaytestViewProvider? view;
   final double initialScale;
   bool paused = false;
   double scale;
@@ -255,8 +397,21 @@ class PlaytestTimeCore {
         _advance = _Advance(id, ms, t, clockMs, _realNow, ms / scale + playtestGuardExtraMs);
         return null;
       case 'state':
+        if (params.containsKey('view3d') && params['view3d'] is! bool) return _error(id, -32602, 'view3d must be true or false');
         if (paused && _watchdogAt >= 0) _arm(_timeoutMs);
-        return _ok(id);
+        final result = state();
+        // The 3D view (section 9): only from a game with a view provider; a provider that fails answers null.
+        final provider = view;
+        if (params['view3d'] == true && provider != null) {
+          Map<String, Object?>? encoded;
+          try {
+            encoded = encodePlaytestView3d(provider());
+          } catch (_) {
+            encoded = null;
+          }
+          result['view3d'] = encoded;
+        }
+        return {'jsonrpc': '2.0', 'id': id, 'result': result};
       default:
         return _error(id, -32601, 'unknown method');
     }
@@ -466,6 +621,9 @@ abstract class RsPlaytestChannel {
   /// Registers (or replaces) the game's handler.
   void setHandler(bool Function(double scale)? handler, {bool unscaledTimeStops = false});
 
+  /// Registers (or replaces, or with null clears) the game's 3D view provider.
+  void setViewProvider(PlaytestViewProvider? provider);
+
   /// One engine frame happened (Flutter's frame callback).
   void engineFrame();
 
@@ -487,10 +645,22 @@ Map<String, Object?> playtestHelloMode({required bool hasHandler, required bool 
 
 /// The hello's game fields for a code first SDK: full capabilities only
 /// when the game registered a handler, else none (the runner then plays the
-/// game exactly as before).
-Map<String, Object?> playtestHelloInfo({required String sdk, required String sdkVersion, required String engine, required bool hasHandler, required bool unscaledTimeStops}) => {
-      'sdk': sdk,
-      'sdk_version': sdkVersion,
-      'engine': engine,
-      ...playtestHelloMode(hasHandler: hasHandler, unscaledTimeStops: unscaledTimeStops),
-    };
+/// game exactly as before). With a handler and [hasView] the capabilities
+/// end with `view3d`.
+Map<String, Object?> playtestHelloInfo({
+  required String sdk,
+  required String sdkVersion,
+  required String engine,
+  required bool hasHandler,
+  required bool unscaledTimeStops,
+  bool hasView = false,
+}) {
+  final mode = playtestHelloMode(hasHandler: hasHandler, unscaledTimeStops: unscaledTimeStops);
+  return {
+    'sdk': sdk,
+    'sdk_version': sdkVersion,
+    'engine': engine,
+    ...mode,
+    'capabilities': playtestHelloCapabilities(mode, view3d: hasView),
+  };
+}

@@ -93,6 +93,7 @@ The key is publishable: it ships inside your build.
 | `setCampaignLink(linkId)` | Send a Ravensight campaign link id with the next session. `true`, or `false` and one warning naming `invalid_link`. On the web the SDK reads it from the page address itself. See "Campaign links". |
 | `on(listener)` | The SDK's events; returns an unsubscribe function. |
 | `setPlaytestTimeHandler(handler, unscaledTimeStops:)`, `playtestTimeScale` | Let a Ravensight playtest pause your game between decisions. See "Playtest pause hook". |
+| `setPlaytestViewProvider(provider)` | Opt-in: give a playtest your game's camera and player in 3D. See "3D view for the playtest". |
 
 ## Delivery
 
@@ -244,6 +245,50 @@ How it stays safe:
   playtest records that your handler refused.
 - Each connection's challenge comes from `Random.secure()`.
 - It sends nothing to Ravensight and needs no ingest key.
+
+### 3D view for the playtest
+
+A 3D game can also tell the playtest where its camera and player are, so
+the playtest can spot a player stuck on the level, falling out of the
+world, a camera inside a wall or upside down, and moves that get nowhere.
+It is opt-in: register a view provider before `init`, together with the
+time handler above (the view is offered only when both are set).
+
+```dart
+Ravensight.setPlaytestViewProvider(() {
+  if (!myGame.inLevel) return null; // no 3D view right now (a menu, a loading screen)
+  return {
+    'camera': {
+      'position': [cam.x, cam.y, cam.z],
+      'forward': [cam.fx, cam.fy, cam.fz], // any length, sent as unit length
+      'up': [cam.ux, cam.uy, cam.uz],
+      'obstructed': cam.insideWall,
+      'obstructed_by': 'Wall_03',         // optional, only when obstructed
+    },
+    'player': {                           // optional
+      'name': 'Player',
+      'position': [p.x, p.y, p.z],
+      'velocity': [p.vx, p.vy, p.vz],     // metres per second
+      'grounded': p.onFloor,
+      'against_wall': p.hitWall,
+    },
+    'world': {'min': [-30, -1, -30], 'max': [30, 12, 30]}, // optional level bounds
+    'game_paused': myGame.menuOpen,       // your own pause menu
+  };
+});
+```
+
+- Units are metres and Y is up. Vectors are lists of three numbers.
+- The SDK rounds every number to 3 decimals, scales `forward` and `up` to
+  unit length, strips control characters from names and cuts them to 64
+  characters. A view with no camera, a number that is not finite, a
+  coordinate above 1,000,000, a zero direction or more than 4 KB is sent as
+  no view.
+- Return null when there is no 3D view right now. A provider that throws
+  answers no view; it never breaks the pause hook.
+- Your provider is called only when the playtest on the same machine that
+  launched the game asks for it, never on its own. The view never leaves
+  that machine and is never sent to Ravensight. Pass null to remove it.
 
 ## Privacy
 

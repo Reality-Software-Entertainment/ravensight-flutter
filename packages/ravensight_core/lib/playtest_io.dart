@@ -38,6 +38,7 @@ class PlaytestSocketChannel implements RsPlaytestChannel {
     bool switchedOff = false,
     bool Function(double scale)? handler,
     bool unscaledTimeStops = false,
+    PlaytestViewProvider? viewProvider,
     Duration frameInterval = const Duration(milliseconds: 16),
   }) {
     final env = environment ?? Platform.environment;
@@ -45,6 +46,7 @@ class PlaytestSocketChannel implements RsPlaytestChannel {
     final control = parsePlaytestControl(env['RAVENSIGHT_PLAYTEST_CONTROL'])!;
     final channel = PlaytestSocketChannel._(control, env['RAVENSIGHT_PLAYTEST_RUN_ID']!, sdk, sdkVersion, engine, frameInterval: frameInterval);
     channel.setHandler(handler, unscaledTimeStops: unscaledTimeStops);
+    channel.setViewProvider(viewProvider);
     channel._run();
     return channel;
   }
@@ -76,7 +78,19 @@ class PlaytestSocketChannel implements RsPlaytestChannel {
     _unscaledTimeStops = unscaledTimeStops;
   }
 
-  Map<String, Object?> _helloInfo() => playtestHelloInfo(sdk: _sdk, sdkVersion: _sdkVersion, engine: _engine, hasHandler: core.apply != null, unscaledTimeStops: _unscaledTimeStops);
+  @override
+  void setViewProvider(PlaytestViewProvider? provider) {
+    core.view = provider;
+  }
+
+  Map<String, Object?> _helloInfo() => playtestHelloInfo(
+        sdk: _sdk,
+        sdkVersion: _sdkVersion,
+        engine: _engine,
+        hasHandler: core.apply != null,
+        unscaledTimeStops: _unscaledTimeStops,
+        hasView: core.view != null,
+      );
 
   void _frame() {
     if (_closed) return;

@@ -22,6 +22,16 @@
   `handler_refused`. Without a handler the hello says `pause_mode: "none"`
   (`playtestHelloMode` in `ravensight_core`, checked against the shared
   hello modes).
+- Pause hook: an opt-in 3D view for the playtest.
+  `Ravensight.setPlaytestViewProvider` registers a function that returns
+  the camera, the player and the level bounds as a map in metres with Y up
+  (or null for no view right now). With a time handler the hello offers
+  `view3d`, and a `state` request with `view3d: true` answers the view,
+  checked, rounded and capped (`encodePlaytestView3d` in
+  `ravensight_core`), or null when the provider has none or throws. Read
+  only by the playtest on the same machine that launched the game; nothing
+  is sent to Ravensight. Checked against the `view3d` section of the shared
+  pause hook vectors.
 
 ## 0.2.1 - 2026-11-29
 
