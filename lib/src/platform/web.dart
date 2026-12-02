@@ -8,6 +8,9 @@ import 'package:ravensight_core/ravensight_core.dart';
 
 const Duration requestTimeout = Duration(seconds: 15);
 
+/// The playtest pause hook never starts on the web.
+RsPlaytestChannel? startPlaytestControl({required bool switchedOff, bool Function(double scale)? handler, bool unscaledTimeStops = false}) => null;
+
 String platformName() => 'web';
 String osName() => 'web';
 bool isMobile() => false;

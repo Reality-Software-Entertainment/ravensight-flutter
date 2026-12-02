@@ -1,5 +1,23 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- Playtest pause hook: a Ravensight playtest of a desktop build can pause
+  the game between the playtester's decisions, slow it down or run it for
+  an exact stretch of game time. The game registers
+  `Ravensight.setPlaytestTimeHandler` (or reads
+  `Ravensight.playtestTimeScale` each frame); without a handler the
+  playtest is told the game cannot pause and plays it in real time. It
+  starts only when the playtest launched the game with its three
+  variables, on Windows, macOS or Linux, connects only to `127.0.0.1`,
+  proves both sides with a challenge and response so the launch secret is
+  never sent, always resumes on its own, and sends nothing to Ravensight.
+  `playtestControl: false` switches it off. The core and the channel are in
+  `ravensight_core` (`package:ravensight_core/playtest_io.dart` for the
+  socket), checked against the shared pause hook vectors.
+
 ## 0.2.1 - 2026-11-29
 
 ### Changed

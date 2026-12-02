@@ -1,0 +1,477 @@
+// The playtest pause hook, platform free: lets a Ravensight playtest freeze
+// the game's clock between the playtester's decisions. Contract:
+// docs/playtest/PAUSE_HOOK_CONTRACT.md in the platform repository; the
+// shared vectors are test/fixtures/pause-hook-vectors.json.
+//
+// This file has no dart:io, so the web build compiles it; it never starts
+// there. The socket lives in `package:ravensight_core/playtest_io.dart`.
+//
+// The channel starts only when the playtest runner launched the game with
+// RAVENSIGHT_PLAYTEST_CONTROL, RAVENSIGHT_PLAYTEST_TOKEN and
+// RAVENSIGHT_PLAYTEST_RUN_ID set, on a desktop platform. A player's build
+// never has them. It sends nothing to Ravensight, and the nonce is never
+// sent, logged or written anywhere.
+import 'dart:convert';
+import 'dart:math';
+
+import 'package:crypto/crypto.dart';
+
+const int playtestProtocol = 1;
+const int playtestMaxLineBytes = 65536;
+const int playtestConnectAttempts = 40;
+const int playtestConnectIntervalMs = 250;
+const int playtestTimeoutDefault = 30000;
+const int playtestTimeoutMin = 1000;
+const int playtestTimeoutMax = 300000;
+const int playtestAdvanceMin = 1;
+const int playtestAdvanceMax = 10000;
+const double playtestGuardExtraMs = 5000;
+
+/// Every capability a game with a registered time handler advertises.
+const List<String> playtestCapabilities = ['pause', 'resume', 'time_scale', 'advance', 'state'];
+
+final RegExp _control = RegExp(r'^tcp://127\.0\.0\.1:([1-9][0-9]{0,4})/([0-9a-f]{64})$');
+
+/// The parsed RAVENSIGHT_PLAYTEST_CONTROL.
+class PlaytestControlString {
+  const PlaytestControlString(this.port, this.nonce);
+  final int port;
+  final String nonce;
+}
+
+/// Parses RAVENSIGHT_PLAYTEST_CONTROL: only exactly
+/// `tcp://127.0.0.1:<port>/<64 lower case hex>` with the port 1 to 65535.
+PlaytestControlString? parsePlaytestControl(Object? value) {
+  if (value is! String) return null;
+  // Dart's `$` without multiLine matches only at the very end, but a value
+  // ending in a newline must be refused too, so check it plainly.
+  if (value.contains('\n') || value.contains('\r')) return null;
+  final m = _control.firstMatch(value);
+  if (m == null) return null;
+  final port = int.parse(m.group(1)!);
+  if (port < 1 || port > 65535) return null;
+  return PlaytestControlString(port, m.group(2)!);
+}
+
+/// True for exactly 64 lower case hex characters (a nonce, challenge or proof).
+bool isHex64(Object? value) {
+  if (value is! String || value.length != 64) return false;
+  for (final c in value.codeUnits) {
+    if (!((c >= 0x30 && c <= 0x39) || (c >= 0x61 && c <= 0x66))) return false;
+  }
+  return true;
+}
+
+/// Constant time comparison of two well formed hex strings, after the shape check.
+bool sameHex(Object? a, Object? b) {
+  if (!isHex64(a) || !isHex64(b)) return false;
+  final left = (a as String).codeUnits;
+  final right = (b as String).codeUnits;
+  if (left.length != right.length) return false;
+  var diff = 0;
+  for (var i = 0; i < left.length; i++) {
+    diff |= left[i] ^ right[i];
+  }
+  return diff == 0;
+}
+
+List<int> _hexBytes(String hex) => List<int>.generate(hex.length ~/ 2, (i) => int.parse(hex.substring(i * 2, i * 2 + 2), radix: 16));
+
+/// proof(label, challenge): HMAC-SHA256 keyed with the nonce's 32 bytes
+/// over `label|challenge`, as lower case hex.
+String playtestProof(String nonceHex, String label, String challenge) =>
+    Hmac(sha256, _hexBytes(nonceHex)).convert(utf8.encode('$label|$challenge')).toString();
+
+/// 32 bytes from a cryptographic generator, as hex.
+String newPlaytestChallenge([Random? random]) {
+  final r = random ?? Random.secure();
+  return List<String>.generate(32, (_) => r.nextInt(256).toRadixString(16).padLeft(2, '0')).join();
+}
+
+/// An integral JSON number as an int, anything else null.
+int? playtestInt(Object? value) {
+  if (value is int) return value;
+  if (value is double && value.isFinite && value == value.truncateToDouble() && value.abs() < 9e15) return value.toInt();
+  return null;
+}
+
+/// Step 3 of the handshake: the game's check of the runner's answer to its
+/// hello. Returns the game_proof to send, or null to close and resume.
+String? verifyRunnerAnswer(Object? message, String nonceHex, String gameChallenge) {
+  if (message is! Map) return null;
+  if (message['jsonrpc'] != '2.0' || message.containsKey('method') || playtestInt(message['id']) != 0) return null;
+  final r = message['result'];
+  if (r is! Map) return null;
+  if (playtestInt(r['protocol']) != playtestProtocol) return null;
+  if (!sameHex(r['runner_proof'], playtestProof(nonceHex, 'runner', gameChallenge))) return null;
+  final runnerChallenge = r['runner_challenge'];
+  if (!isHex64(runnerChallenge) || runnerChallenge == gameChallenge) return null;
+  return playtestProof(nonceHex, 'game', runnerChallenge as String);
+}
+
+/// Whether the channel may start (contract section 1). [platform] is
+/// `desktop`, `web` or `mobile`.
+bool shouldActivatePlaytestControl(Map<String, String> env, {required String platform, bool switchedOff = false}) {
+  if (switchedOff || platform != 'desktop') return false;
+  if ((env['RAVENSIGHT_PLAYTEST_TOKEN'] ?? '').isEmpty) return false;
+  if ((env['RAVENSIGHT_PLAYTEST_RUN_ID'] ?? '').isEmpty) return false;
+  return parsePlaytestControl(env['RAVENSIGHT_PLAYTEST_CONTROL']) != null;
+}
+
+class _Advance {
+  _Advance(this.id, this.ms, this.timeout, this.startClock, this.startReal, this.guard);
+  final int id;
+  final int ms;
+  final int timeout;
+  final double startClock;
+  final double startReal;
+  final double guard;
+}
+
+/// The state machine every SDK shares. [apply] gets the scale the game
+/// should run at (0 paused) whenever it changes and returns false to
+/// refuse it; without one the scale is only a value the game reads.
+class PlaytestTimeCore {
+  PlaytestTimeCore({double initialScale = 1.0, this.apply})
+      : scale = initialScale,
+        initialScale = initialScale;
+
+  /// The game's handler, or null. Settable so a game can register late.
+  bool Function(double scale)? apply;
+  final double initialScale;
+  bool paused = false;
+  double scale;
+  double clockMs = 0;
+  int frames = 0;
+  double _realNow = 0;
+  double _watchdogAt = -1;
+  int _timeoutMs = playtestTimeoutDefault;
+  _Advance? _advance;
+  final List<Map<String, Object?>> _out = [];
+
+  bool get busy => _advance != null;
+
+  /// The scale the game should run at now: 0 paused.
+  double get engineScale => paused ? 0.0 : scale;
+
+  Map<String, Object?> state() => {'paused': paused, 'scale': scale, 'clock_ms': clockMs, 'frame': frames};
+
+  /// Answers and notifications produced by frames (a finished advance, a
+  /// watchdog resume), in order.
+  List<Map<String, Object?>> take() {
+    final taken = List<Map<String, Object?>>.of(_out);
+    _out.clear();
+    return taken;
+  }
+
+  static Map<String, Object?> _error(Object? id, int code, String message) => {
+        'jsonrpc': '2.0',
+        'id': id,
+        'error': {'code': code, 'message': message},
+      };
+
+  Map<String, Object?> _ok(int id) => {'jsonrpc': '2.0', 'id': id, 'result': state()};
+
+  void _arm(int timeout) {
+    _timeoutMs = timeout;
+    _watchdogAt = _realNow + timeout;
+  }
+
+  bool _move(bool toPaused, double toScale) {
+    final target = toPaused ? 0.0 : toScale;
+    final handler = apply;
+    if (handler != null && (target - engineScale).abs() > 1e-9) {
+      bool ok;
+      try {
+        ok = handler(target);
+      } catch (_) {
+        ok = false;
+      }
+      if (!ok) return false;
+    }
+    paused = toPaused;
+    scale = toScale;
+    return true;
+  }
+
+  // Returns the timeout, or an error answer.
+  Object _timeout(Map params, int id) {
+    if (!params.containsKey('timeout_ms')) return playtestTimeoutDefault;
+    final t = playtestInt(params['timeout_ms']);
+    if (t == null || t < playtestTimeoutMin || t > playtestTimeoutMax) return _error(id, -32602, 'timeout_ms out of range');
+    return t;
+  }
+
+  /// Handles one request; returns the answer, or null when it is deferred
+  /// (advance answers from [frame] once the game time has run).
+  Map<String, Object?>? handle(Object? request) {
+    if (request is! Map) return _error(null, -32600, 'invalid request');
+    final rawId = request['id'];
+    final id = playtestInt(rawId);
+    final method = request['method'];
+    if (id == null || method is! String) return _error(rawId, -32600, 'invalid request');
+    Map params = const {};
+    if (request.containsKey('params')) {
+      final p = request['params'];
+      if (p is! Map) return _error(id, -32602, 'params must be an object');
+      params = p;
+    }
+    switch (method) {
+      case 'pause':
+        final t = _timeout(params, id);
+        if (t is! int) return t as Map<String, Object?>;
+        if (!_move(true, scale)) return _error(id, -32000, 'the game refused to pause');
+        _arm(t);
+        return _ok(id);
+      case 'resume':
+        if (!_move(false, scale)) return _error(id, -32000, 'the game refused to resume');
+        _watchdogAt = -1;
+        return _ok(id);
+      case 'time_scale':
+        final s = params['scale'];
+        if (s is! num || s.isNaN || s <= 0 || s > 1) return _error(id, -32602, 'scale must be above 0 and at most 1');
+        if (!_move(paused, s.toDouble())) return _error(id, -32000, 'the game refused the scale');
+        return _ok(id);
+      case 'advance':
+        final ms = playtestInt(params['ms']);
+        if (ms == null || ms < playtestAdvanceMin || ms > playtestAdvanceMax) return _error(id, -32602, 'ms out of range');
+        final t = _timeout(params, id);
+        if (t is! int) return t as Map<String, Object?>;
+        if (!_move(false, scale)) return _error(id, -32000, 'the game refused to run');
+        _watchdogAt = -1;
+        _advance = _Advance(id, ms, t, clockMs, _realNow, ms / scale + playtestGuardExtraMs);
+        return null;
+      case 'state':
+        if (paused && _watchdogAt >= 0) _arm(_timeoutMs);
+        return _ok(id);
+      default:
+        return _error(id, -32601, 'unknown method');
+    }
+  }
+
+  void _finishAdvance(bool cutShort) {
+    final done = _advance!;
+    _advance = null;
+    _move(true, scale);
+    _arm(done.timeout);
+    final result = state()..['advanced_ms'] = clockMs - done.startClock;
+    if (cutShort) result['cut_short'] = true;
+    _out.add({'jsonrpc': '2.0', 'id': done.id, 'result': result});
+  }
+
+  /// One frame: real milliseconds, and the game milliseconds the game ran
+  /// (worked out from the scale when null).
+  void frame(double realMs, [double? scaledMs]) {
+    _realNow += realMs;
+    frames += 1;
+    clockMs += scaledMs ?? (paused ? 0.0 : realMs * scale);
+    final adv = _advance;
+    if (adv != null) {
+      if (clockMs - adv.startClock >= adv.ms) {
+        _finishAdvance(false);
+      } else if (_realNow - adv.startReal >= adv.guard) {
+        _finishAdvance(true);
+      }
+    } else if (paused && _watchdogAt >= 0 && _realNow >= _watchdogAt) {
+      _move(false, scale);
+      // Never left paused: a refusing handler still loses the pause.
+      paused = false;
+      _watchdogAt = -1;
+      _out.add({
+        'jsonrpc': '2.0',
+        'method': 'auto_resumed',
+        'params': {'reason': 'timeout', 'clock_ms': clockMs},
+      });
+    }
+  }
+
+  /// The runner is gone: the game's own clock comes back.
+  void disconnectRunner() {
+    _advance = null;
+    _watchdogAt = -1;
+    if (!_move(false, initialScale)) {
+      paused = false;
+      scale = initialScale;
+    }
+  }
+}
+
+/// The game's end of one connection, without the socket: feed it the bytes
+/// the runner sent, tick it once a frame, and it writes lines through
+/// [send] and calls [onClose] once when the channel ends for good.
+class PlaytestSession {
+  PlaytestSession({
+    required this.nonce,
+    required this.runId,
+    required this.core,
+    required this.send,
+    required this.helloInfo,
+    this.onClose,
+    String? gameChallenge,
+  }) : gameChallenge = gameChallenge ?? newPlaytestChallenge();
+
+  final String nonce;
+  final String runId;
+  final PlaytestTimeCore core;
+
+  /// Writes one line (without the newline).
+  final void Function(String line) send;
+
+  /// sdk, sdk_version, engine, capabilities, pause_mode, unscaled_time,
+  /// read when the hello is sent.
+  final Map<String, Object?> Function() helloInfo;
+  final void Function()? onClose;
+
+  /// Fresh for this connection; the nonce itself is never sent.
+  final String gameChallenge;
+  bool authenticated = false;
+  bool closed = false;
+  bool _helloSent = false;
+  final List<int> _buffer = [];
+  final List<Object?> _queue = [];
+
+  Map<String, Object?> hello() => {
+        'jsonrpc': '2.0',
+        'id': 0,
+        'method': 'hello',
+        'params': {
+          ...helloInfo(),
+          'protocol': playtestProtocol,
+          'game_challenge': gameChallenge,
+          'run_id': runId,
+          'clock_ms': core.clockMs,
+          'frame': core.frames,
+        },
+      };
+
+  /// Step 1: sends the hello once the socket is open.
+  void start() {
+    if (_helloSent || closed) return;
+    _helloSent = true;
+    _send(hello());
+  }
+
+  void _send(Map<String, Object?> message) {
+    if (closed) return;
+    try {
+      send(jsonEncode(message));
+    } catch (_) {
+      close();
+    }
+  }
+
+  /// Bytes from the runner.
+  void receive(List<int> bytes) {
+    if (closed) return;
+    try {
+      _buffer.addAll(bytes);
+      while (!closed) {
+        final end = _buffer.indexOf(10);
+        if (end == -1) {
+          if (_buffer.length > playtestMaxLineBytes) close();
+          break;
+        }
+        if (end > playtestMaxLineBytes) {
+          close();
+          break;
+        }
+        final raw = _buffer.sublist(0, end);
+        _buffer.removeRange(0, end + 1);
+        _line(raw);
+      }
+      _serve();
+    } catch (_) {
+      // Nothing from the runner may break the game: close and resume.
+      close();
+    }
+  }
+
+  void _line(List<int> raw) {
+    Object? message;
+    try {
+      message = jsonDecode(utf8.decode(raw));
+    } catch (_) {
+      close();
+      return;
+    }
+    if (message is! Map) {
+      close();
+      return;
+    }
+    if (!authenticated) {
+      // The runner must prove the nonce before anything is obeyed.
+      final proof = _helloSent ? verifyRunnerAnswer(message, nonce, gameChallenge) : null;
+      if (proof == null) {
+        close();
+        return;
+      }
+      _send({
+        'jsonrpc': '2.0',
+        'method': 'hello_proof',
+        'params': {'game_proof': proof},
+      });
+      if (!closed) authenticated = true;
+      return;
+    }
+    _queue.add(message);
+  }
+
+  void _serve() {
+    for (final m in core.take()) {
+      _send(m);
+    }
+    while (authenticated && !core.busy && _queue.isNotEmpty && !closed) {
+      final answer = core.handle(_queue.removeAt(0));
+      if (answer != null) _send(answer);
+    }
+  }
+
+  /// One frame of the game.
+  void tick(double realMs, [double? scaledMs]) {
+    if (closed) return;
+    try {
+      core.frame(realMs, scaledMs);
+      _serve();
+    } catch (_) {
+      close();
+    }
+  }
+
+  /// Ends the channel for good and gives the game its own clock back.
+  void close() {
+    if (closed) return;
+    closed = true;
+    _queue.clear();
+    _buffer.clear();
+    core.disconnectRunner();
+    onClose?.call();
+  }
+}
+
+/// What the Flutter package holds: one channel per process, or none.
+abstract class RsPlaytestChannel {
+  /// The scale the game should run at now: 0 paused, below 1 slowed, else
+  /// the game's own scale.
+  double get engineScale;
+
+  /// Registers (or replaces) the game's handler.
+  void setHandler(bool Function(double scale)? handler, {bool unscaledTimeStops = false});
+
+  /// One engine frame happened (Flutter's frame callback).
+  void engineFrame();
+
+  /// Ends the channel for good.
+  void close();
+}
+
+/// The hello's game fields for a code first SDK: full capabilities only
+/// when the game registered a handler, else none (the runner then plays the
+/// game exactly as before).
+Map<String, Object?> playtestHelloInfo({required String sdk, required String sdkVersion, required String engine, required bool hasHandler, required bool unscaledTimeStops}) => {
+      'sdk': sdk,
+      'sdk_version': sdkVersion,
+      'engine': engine,
+      'capabilities': hasHandler ? List<String>.of(playtestCapabilities) : <String>[],
+      'pause_mode': hasHandler ? 'callback' : 'none',
+      'unscaled_time': hasHandler ? (unscaledTimeStops ? 'stops' : 'keeps_running') : 'unknown',
+    };

@@ -68,6 +68,7 @@ The key is publishable: it ships inside your build.
 | `flushInterval` | 2 seconds | How long an event waits to be batched. |
 | `sessionTimeout` | 30 minutes | Time in the background (iOS, Android) after which a return is a new session. |
 | `debug` | `false` | Print informational lines. |
+| `playtestControl` | `true` | `false` switches the playtest pause hook off (see "Playtest pause hook"). |
 
 ## Functions
 
@@ -91,6 +92,7 @@ The key is publishable: it ships inside your build.
 | `isIdentified` | `true` while an account is set by `identify()`. |
 | `setCampaignLink(linkId)` | Send a Ravensight campaign link id with the next session. `true`, or `false` and one warning naming `invalid_link`. On the web the SDK reads it from the page address itself. See "Campaign links". |
 | `on(listener)` | The SDK's events; returns an unsubscribe function. |
+| `setPlaytestTimeHandler(handler, unscaledTimeStops:)`, `playtestTimeScale` | Let a Ravensight playtest pause your game between decisions. See "Playtest pause hook". |
 
 ## Delivery
 
@@ -195,8 +197,49 @@ session:
   player and the session are then counted on the Campaign links page, by
   link, and those players open in Player insights.
 
-This SDK has no playtest mode, so the playtest rules for identify and
-campaign links (memory only, nothing sent) have nothing to act on.
+Identify and campaign links have no playtest mode here, so the playtest
+rules for them (memory only, nothing sent) have nothing to act on. The
+playtest variables are read only by the pause hook below.
+
+## Playtest pause hook
+
+A Ravensight playtest of a desktop build can freeze your game's clock while
+the playtester decides what to do next, slow it down, or run it for an exact
+stretch of game time. The playtest asks; your game does the pausing.
+
+Flutter has no single game clock the SDK could stop, so **a game that does
+not register a handler is not paused**: the playtest is then told the game
+cannot pause and plays it in real time, exactly as without the hook.
+Register the handler before `init`:
+
+```dart
+Ravensight.setPlaytestTimeHandler((scale) {
+  // 0 means paused, a value below 1 slow motion, 1 normal speed.
+  myGame.timeScale = scale; // for example your game engine's own pause or speed
+  return true;              // false refuses, and nothing changes
+});
+await Ravensight.init(ingestKey: 'gt_live_...');
+```
+
+Or read `Ravensight.playtestTimeScale` each frame and multiply your game's
+delta time by it. It is `1` outside a playtest. Pass
+`unscaledTimeStops: true` when nothing in your game moves on real time
+while paused.
+
+How it stays safe:
+
+- It starts only when the playtest launched the game with its own
+  `RAVENSIGHT_PLAYTEST_CONTROL`, `RAVENSIGHT_PLAYTEST_TOKEN` and
+  `RAVENSIGHT_PLAYTEST_RUN_ID` variables, on Windows, macOS or Linux. A
+  player's build never has them, so it never opens a connection. Web,
+  Android and iOS never start it. `playtestControl: false` switches it off.
+- It connects only to `127.0.0.1`, and each side proves it holds the
+  launch's secret before anything is obeyed; the secret itself is never
+  sent or saved.
+- A pause always ends: with no word from the playtest for its time limit
+  (30 seconds by default), and at once if the connection drops or sends
+  anything unexpected, the game runs again at its own speed.
+- It sends nothing to Ravensight and needs no ingest key.
 
 ## Privacy
 
@@ -213,6 +256,8 @@ What is sent:
   `identify()`, once per session (see "Identify players who sign in").
 - **A campaign link id**, once, on the first session after it is read from
   the page address or set with `setCampaignLink()` (see "Campaign links").
+- The playtest pause hook (only in a playtest, see above) talks to the
+  playtest on the same machine and sends nothing to Ravensight.
 - No advertising identifier, no names, no emails: there is no field for
   them, and `identify()` refuses any value containing `@`.
 

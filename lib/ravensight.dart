@@ -13,6 +13,7 @@ import 'dart:math';
 import 'dart:ui';
 
 import 'package:flutter/foundation.dart';
+import 'package:flutter/scheduler.dart';
 import 'package:flutter/widgets.dart';
 
 import 'package:ravensight_core/ravensight_core.dart';
@@ -52,6 +53,12 @@ class Ravensight {
   // earlier launch saved, before it can be sent.
   static bool _resetIdentityAtInit = false;
 
+  // The playtest pause hook (one channel per process, checked once).
+  static RsPlaytestChannel? _playtest;
+  static bool _playtestChecked = false;
+  static bool Function(double scale)? _playtestHandler;
+  static bool _playtestUnscaledStops = false;
+
   /// How long a quit waits for the last batch.
   static const Duration quitTimeout = Duration(milliseconds: 1500);
 
@@ -60,6 +67,9 @@ class Ravensight {
   ///
   /// Without an [ingestKey] the SDK is inert: no files, no network. Pass
   /// [optional] to silence the one warning that prints.
+  ///
+  /// [playtestControl] false switches the playtest pause hook off (see
+  /// [setPlaytestTimeHandler]); it never starts outside a playtest anyway.
   static Future<bool> init({
     required String? ingestKey,
     String gameVersion = '1.0.0',
@@ -73,7 +83,11 @@ class Ravensight {
     Duration sessionTimeout = const Duration(minutes: 30),
     bool debug = false,
     bool optional = false,
+    bool playtestControl = true,
   }) async {
+    // Before the key check: a keyless development build can still be paused
+    // by a playtest; analytics stays off.
+    _startPlaytestControl(playtestControl);
     if (_core != null || _starting) return isEnabled;
     final key = (ingestKey ?? '').trim();
     _debug = debug;
@@ -150,6 +164,37 @@ class Ravensight {
     } finally {
       _starting = false;
     }
+  }
+
+  static void _startPlaytestControl(bool enabled) {
+    if (_playtestChecked) return;
+    _playtestChecked = true;
+    final channel = platform.startPlaytestControl(switchedOff: !enabled, handler: _playtestHandler, unscaledTimeStops: _playtestUnscaledStops);
+    if (channel == null) return;
+    _playtest = channel;
+    WidgetsFlutterBinding.ensureInitialized();
+    SchedulerBinding.instance.addPersistentFrameCallback((_) => _playtest?.engineFrame());
+  }
+
+  /// The playtest pause hook's scale for the game's own clock: `0` while a
+  /// playtest holds the game paused, below `1` when it asked for slow
+  /// motion, else `1`. Always `1` outside a playtest (the channel only
+  /// starts when the playtest runner launched a desktop build).
+  ///
+  /// Flutter has no single game clock the SDK could stop, so a game that
+  /// neither reads this nor registers [setPlaytestTimeHandler] is not paused.
+  static double get playtestTimeScale => _playtest?.engineScale ?? 1.0;
+
+  /// Lets a playtest pause, slow down and step the game. [handler] gets the
+  /// scale the game should run at (`0` paused) and returns true once it
+  /// applied it; false refuses and nothing changes. Register it before
+  /// [init] so the playtest learns the game can be paused. Set
+  /// [unscaledTimeStops] when nothing in the game moves on real time while
+  /// paused. Pass null to remove it.
+  static void setPlaytestTimeHandler(bool Function(double scale)? handler, {bool unscaledTimeStops = false}) {
+    _playtestHandler = handler;
+    _playtestUnscaledStops = unscaledTimeStops;
+    _playtest?.setHandler(handler, unscaledTimeStops: unscaledTimeStops);
   }
 
   static void _log(String level, String message) {
@@ -487,5 +532,10 @@ class Ravensight {
     _heldAccountId = null;
     _heldCampaignLink = null;
     _resetIdentityAtInit = false;
+    _playtest?.close();
+    _playtest = null;
+    _playtestChecked = false;
+    _playtestHandler = null;
+    _playtestUnscaledStops = false;
   }
 }
