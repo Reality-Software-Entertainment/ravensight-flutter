@@ -216,7 +216,7 @@ Register the handler before `init`:
 Ravensight.setPlaytestTimeHandler((scale) {
   // 0 means paused, a value below 1 slow motion, 1 normal speed.
   myGame.timeScale = scale; // for example your game engine's own pause or speed
-  return true;              // false refuses, and nothing changes
+  return true;              // false refuses a playtest's request
 });
 await Ravensight.init(ingestKey: 'gt_live_...');
 ```
@@ -238,7 +238,11 @@ How it stays safe:
   sent or saved.
 - A pause always ends: with no word from the playtest for its time limit
   (30 seconds by default), and at once if the connection drops or sends
-  anything unexpected, the game runs again at its own speed.
+  anything unexpected, the game runs again at its own speed. Your handler
+  is called once with that speed, and the pause ends even if it returns
+  false or throws: `playtestTimeScale` is back to the running speed and the
+  playtest records that your handler refused.
+- Each connection's challenge comes from `Random.secure()`.
 - It sends nothing to Ravensight and needs no ingest key.
 
 ## Privacy

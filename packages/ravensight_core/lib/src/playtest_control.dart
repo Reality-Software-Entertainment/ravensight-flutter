@@ -130,7 +130,9 @@ class _Advance {
 
 /// The state machine every SDK shares. [apply] gets the scale the game
 /// should run at (0 paused) whenever it changes and returns false to
-/// refuse it; without one the scale is only a value the game reads.
+/// refuse it; without one the scale is only a value the game reads. A
+/// refused runner request changes nothing, but the watchdog and a lost
+/// runner end the pause whatever [apply] answers.
 class PlaytestTimeCore {
   PlaytestTimeCore({double initialScale = 1.0, this.apply})
       : scale = initialScale,
@@ -177,21 +179,32 @@ class PlaytestTimeCore {
     _watchdogAt = _realNow + timeout;
   }
 
-  bool _move(bool toPaused, double toScale) {
-    final target = toPaused ? 0.0 : toScale;
+  // Asks the game's handler for [target] when it changes; true when applied.
+  bool _ask(double target) {
     final handler = apply;
-    if (handler != null && (target - engineScale).abs() > 1e-9) {
-      bool ok;
-      try {
-        ok = handler(target);
-      } catch (_) {
-        ok = false;
-      }
-      if (!ok) return false;
+    if (handler == null || (target - engineScale).abs() <= 1e-9) return true;
+    try {
+      return handler(target);
+    } catch (_) {
+      return false;
     }
+  }
+
+  bool _move(bool toPaused, double toScale) {
+    if (!_ask(toPaused ? 0.0 : toScale)) return false;
     paused = toPaused;
     scale = toScale;
     return true;
+  }
+
+  // The watchdog and a lost runner (contract section 4, rules 1 and 2): ask
+  // the handler once and leave the pause whatever it answers. Returns
+  // whether the handler refused.
+  bool _forceRun(double toScale) {
+    final refused = !_ask(toScale);
+    paused = false;
+    scale = toScale;
+    return refused;
   }
 
   // Returns the timeout, or an error answer.
@@ -273,14 +286,13 @@ class PlaytestTimeCore {
         _finishAdvance(true);
       }
     } else if (paused && _watchdogAt >= 0 && _realNow >= _watchdogAt) {
-      _move(false, scale);
       // Never left paused: a refusing handler still loses the pause.
-      paused = false;
+      final refused = _forceRun(scale);
       _watchdogAt = -1;
       _out.add({
         'jsonrpc': '2.0',
         'method': 'auto_resumed',
-        'params': {'reason': 'timeout', 'clock_ms': clockMs},
+        'params': {'reason': 'timeout', 'clock_ms': clockMs, 'handler_refused': refused},
       });
     }
   }
@@ -289,10 +301,7 @@ class PlaytestTimeCore {
   void disconnectRunner() {
     _advance = null;
     _watchdogAt = -1;
-    if (!_move(false, initialScale)) {
-      paused = false;
-      scale = initialScale;
-    }
+    _forceRun(initialScale);
   }
 }
 
@@ -464,6 +473,18 @@ abstract class RsPlaytestChannel {
   void close();
 }
 
+/// The hello's pause_mode, unscaled_time and capabilities for a code first
+/// SDK (no engine clock; vectors hello_modes, engine_clock false): with a
+/// handler `callback` and every capability; without one `none`, `unknown`
+/// and no capabilities, whatever the game declared.
+Map<String, Object?> playtestHelloMode({required bool hasHandler, required bool unscaledTimeStops}) => hasHandler
+    ? {
+        'pause_mode': 'callback',
+        'unscaled_time': unscaledTimeStops ? 'stops' : 'keeps_running',
+        'capabilities': List<String>.of(playtestCapabilities),
+      }
+    : {'pause_mode': 'none', 'unscaled_time': 'unknown', 'capabilities': <String>[]};
+
 /// The hello's game fields for a code first SDK: full capabilities only
 /// when the game registered a handler, else none (the runner then plays the
 /// game exactly as before).
@@ -471,7 +492,5 @@ Map<String, Object?> playtestHelloInfo({required String sdk, required String sdk
       'sdk': sdk,
       'sdk_version': sdkVersion,
       'engine': engine,
-      'capabilities': hasHandler ? List<String>.of(playtestCapabilities) : <String>[],
-      'pause_mode': hasHandler ? 'callback' : 'none',
-      'unscaled_time': hasHandler ? (unscaledTimeStops ? 'stops' : 'keeps_running') : 'unknown',
+      ...playtestHelloMode(hasHandler: hasHandler, unscaledTimeStops: unscaledTimeStops),
     };

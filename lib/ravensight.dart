@@ -187,7 +187,8 @@ class Ravensight {
 
   /// Lets a playtest pause, slow down and step the game. [handler] gets the
   /// scale the game should run at (`0` paused) and returns true once it
-  /// applied it; false refuses and nothing changes. Register it before
+  /// applied it; false refuses a playtest's request and nothing changes (a
+  /// timed out pause or a lost playtest still ends). Register it before
   /// [init] so the playtest learns the game can be paused. Set
   /// [unscaledTimeStops] when nothing in the game moves on real time while
   /// paused. Pass null to remove it.

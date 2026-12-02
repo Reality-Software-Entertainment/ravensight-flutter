@@ -17,6 +17,11 @@
   `playtestControl: false` switches it off. The core and the channel are in
   `ravensight_core` (`package:ravensight_core/playtest_io.dart` for the
   socket), checked against the shared pause hook vectors.
+- Pause hook: a timed out pause and a lost playtest end the pause even when
+  the game's handler refuses or throws, and the `auto_resumed` notice says
+  `handler_refused`. Without a handler the hello says `pause_mode: "none"`
+  (`playtestHelloMode` in `ravensight_core`, checked against the shared
+  hello modes).
 
 ## 0.2.1 - 2026-11-29
 

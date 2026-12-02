@@ -89,10 +89,22 @@ void main() {
 
     test('sessions', () {
       final sessions = vectors['sessions'] as List;
-      expect(sessions.length, 8);
+      expect(sessions.length, 11);
+      expect(sessions.where((s) => s['handler'] == true).length, 3);
       for (final s in sessions) {
         final name = s['name'] as String;
-        final core = PlaytestTimeCore();
+        // "handler": true runs with a recording handler that accepts until a
+        // handler_refuses step says otherwise.
+        final hooked = s['handler'] == true;
+        var refuses = false;
+        double? lastHandlerScale;
+        final core = PlaytestTimeCore(
+            apply: hooked
+                ? (scale) {
+                    lastHandlerScale = scale;
+                    return !refuses;
+                  }
+                : null);
         for (final step in s['steps'] as List) {
           final st = step as Map;
           if (st.containsKey('frame')) {
@@ -125,10 +137,28 @@ void main() {
             core.disconnectRunner();
           } else if (st.containsKey('expect_engine_scale')) {
             expect(core.engineScale, closeTo((st['expect_engine_scale'] as num).toDouble(), 1e-9), reason: name);
+          } else if (st.containsKey('handler_refuses')) {
+            expect(hooked, isTrue, reason: '$name: handler_refuses needs a handler session');
+            refuses = st['handler_refuses'] as bool;
+          } else if (st.containsKey('expect_handler_scale')) {
+            expect(hooked, isTrue, reason: '$name: expect_handler_scale needs a handler session');
+            expect(lastHandlerScale, isNotNull, reason: name);
+            expect(lastHandlerScale!, closeTo((st['expect_handler_scale'] as num).toDouble(), 1e-9), reason: name);
           } else {
             fail('$name: unknown step $st');
           }
         }
+      }
+    });
+
+    test('hello modes for a code first SDK', () {
+      final rows = (vectors['hello_modes']['cases'] as List).where((c) => c['engine_clock'] == false).toList();
+      expect(rows, isNotEmpty);
+      for (final c in rows) {
+        final mode = playtestHelloMode(hasHandler: c['handler'] as bool, unscaledTimeStops: c['unscaled_time_stops'] as bool);
+        expect(mode, equals(c['expect']), reason: c['name'] as String);
+        final info = playtestHelloInfo(sdk: 'flutter', sdkVersion: '1', engine: 'Flutter', hasHandler: c['handler'] as bool, unscaledTimeStops: c['unscaled_time_stops'] as bool);
+        expectSubset(info, c['expect'] as Map, c['name'] as String);
       }
     });
 
@@ -238,7 +268,27 @@ void main() {
       allow = false;
       core.frame(1000);
       expect(core.paused, isFalse);
-      expect(core.take().single['method'], 'auto_resumed');
+      expect(core.engineScale, 1.0);
+      final note = core.take().single;
+      expect(note['method'], 'auto_resumed');
+      expect((note['params'] as Map)['handler_refused'], isTrue);
+      core.frame(1000);
+      expect(core.take(), isEmpty, reason: 'no retry');
+    });
+
+    test('the watchdog ends a pause when the handler throws', () {
+      final core = PlaytestTimeCore(apply: (s) => s == 0 ? true : throw StateError('no'));
+      core.handle({'jsonrpc': '2.0', 'id': 1, 'method': 'pause', 'params': {'timeout_ms': 1000}});
+      core.frame(1000);
+      expect(core.paused, isFalse);
+      expect((core.take().single['params'] as Map)['handler_refused'], isTrue);
+    });
+
+    test('the watchdog says handler_refused false with no handler', () {
+      final core = PlaytestTimeCore();
+      core.handle({'jsonrpc': '2.0', 'id': 1, 'method': 'pause', 'params': {'timeout_ms': 1000}});
+      core.frame(1000);
+      expect((core.take().single['params'] as Map)['handler_refused'], isFalse);
     });
 
     test('an integral float is an integer', () {
