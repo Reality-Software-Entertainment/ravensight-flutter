@@ -13,6 +13,7 @@ import 'dart:math';
 import 'dart:ui';
 
 import 'package:flutter/foundation.dart';
+import 'package:flutter/rendering.dart' show OffsetLayer;
 import 'package:flutter/scheduler.dart';
 import 'package:flutter/widgets.dart';
 
@@ -262,6 +263,58 @@ class Ravensight {
   static void setPlaytestFrameProvider(PlaytestFrameProvider? provider) {
     _playtestFrameProvider = provider;
     _playtest?.setFrameProvider(provider);
+  }
+
+  /// A ready-made frame provider for [setPlaytestFrameProvider]: the next
+  /// frame Flutter renders of the app's whole view (the first view, as the
+  /// player sees it, at its physical pixel size), as a PNG. Null when there
+  /// is no view yet or nothing has been painted. Needs no widget of its own:
+  ///
+  /// ```dart
+  /// Ravensight.setPlaytestTimeHandler((scale) { gameSpeed = scale; return true; });
+  /// Ravensight.setPlaytestFrameProvider(Ravensight.playtestViewFrames);
+  /// await Ravensight.init(ingestKey: '...');
+  /// ```
+  ///
+  /// The SDK calls it only when the local playtest runner that launched the
+  /// game asks for a frame; nothing is sent to Ravensight.
+  static Future<PlaytestFrame?> playtestViewFrames() async {
+    if (!_bindingReady) return null;
+    final binding = WidgetsBinding.instance;
+    // The next frame rendered, so the picture is what the player sees now;
+    // a paused game still renders when asked.
+    binding.scheduleFrame();
+    await binding.endOfFrame;
+    if (binding.renderViews.isEmpty) return null;
+    final view = binding.renderViews.first;
+    // RenderView's root layer is an OffsetLayer, read here because a frame
+    // of the whole view has no boundary of its own to ask.
+    // ignore: invalid_use_of_protected_member
+    final layer = view.layer;
+    if (layer is! OffsetLayer) return null;
+    // The root layer already scales logical pixels to physical ones, so the
+    // bounds are the physical size at a ratio of 1.
+    final physical = view.size * view.configuration.devicePixelRatio;
+    final width = physical.width.round(), height = physical.height.round();
+    if (width < 1 || height < 1) return null;
+    final image = await layer.toImage(Offset.zero & Size(width.toDouble(), height.toDouble()));
+    try {
+      final data = await image.toByteData(format: ImageByteFormat.png);
+      if (data == null) return null;
+      return PlaytestFrame(width: image.width, height: image.height, png: data.buffer.asUint8List(data.offsetInBytes, data.lengthInBytes));
+    } finally {
+      image.dispose();
+    }
+  }
+
+  // Whether the Flutter binding exists, without creating one.
+  static bool get _bindingReady {
+    try {
+      WidgetsBinding.instance;
+      return true;
+    } catch (_) {
+      return false;
+    }
   }
 
   static void _log(String level, String message) {

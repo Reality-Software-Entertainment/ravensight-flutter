@@ -1,3 +1,6 @@
 # The example is its own package, so it names the Flutter lints itself
 # (and lists them in its dev_dependencies) for the include to resolve.
+analyzer:
+  exclude:
+    - build/**
 include: package:flutter_lints/flutter.yaml

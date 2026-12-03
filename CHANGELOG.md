@@ -43,6 +43,16 @@
   ms answers no frame. Read only by the playtest on the same machine that
   launched the game; nothing is sent to Ravensight. Checked against the
   `frame` section of the shared pause hook vectors.
+- Pause hook: `Ravensight.playtestViewFrames`, a ready-made frame
+  provider. It waits for the next frame Flutter draws and sends the app's
+  whole window at its pixel size (the window's size times its device pixel
+  ratio) as a PNG, or no frame before anything is drawn. Register it with
+  `Ravensight.setPlaytestFrameProvider(Ravensight.playtestViewFrames)`.
+
+### Fixed
+
+- The Flutter package's own code is now checked with `flutter analyze`
+  and `flutter test` (Flutter 3.50.1); the analysis skips build folders.
 
 ## 0.2.1 - 2026-11-29
 

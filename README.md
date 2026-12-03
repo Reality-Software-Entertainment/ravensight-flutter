@@ -95,6 +95,7 @@ The key is publishable: it ships inside your build.
 | `setPlaytestTimeHandler(handler, unscaledTimeStops:)`, `playtestTimeScale` | Let a Ravensight playtest pause your game between decisions. See "Playtest pause hook". |
 | `setPlaytestViewProvider(provider)` | Opt-in: give a playtest your game's camera and player in 3D. See "3D view for the playtest". |
 | `setPlaytestFrameProvider(provider)` | Opt-in: let a playtest see your game through frames it takes itself. See "Game frames for the playtest". |
+| `playtestViewFrames` | A ready-made frame provider: the whole window as Flutter draws it. |
 
 ## Delivery
 
@@ -299,9 +300,23 @@ playtest may not have given. A desktop game can hand the playtest its own
 frames instead: register a frame provider before `init`, together with the
 time handler above (frames are offered only when both are set).
 
-The provider returns a `PlaytestFrame` (the PNG's width and height in
+The SDK has a ready-made provider that sends the app's whole window, as
+Flutter renders it, at its pixel size:
+
+```dart
+Ravensight.setPlaytestTimeHandler((scale) { gameSpeed = scale; return true; });
+Ravensight.setPlaytestFrameProvider(Ravensight.playtestViewFrames);
+await Ravensight.init(ingestKey: 'gt_live_...');
+```
+
+`Ravensight.playtestViewFrames` waits for the next frame Flutter draws and
+captures the first view, so it needs no widget of its own; it gives no
+frame before the app has drawn one.
+
+Your own provider returns a `PlaytestFrame` (the PNG's width and height in
 pixels and its bytes) or null when there is no frame. It may return a
-`Future`. Wrap your game in a `RepaintBoundary` with a key and capture it:
+`Future`. To send only part of the window, wrap it in a `RepaintBoundary`
+with a key and capture it:
 
 ```dart
 import 'dart:ui' as ui;
