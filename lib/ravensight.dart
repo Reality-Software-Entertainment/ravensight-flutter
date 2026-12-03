@@ -13,13 +13,15 @@ import 'dart:math';
 import 'dart:ui';
 
 import 'package:flutter/foundation.dart';
+import 'package:flutter/rendering.dart' show OffsetLayer;
+import 'package:flutter/scheduler.dart';
 import 'package:flutter/widgets.dart';
 
 import 'package:ravensight_core/ravensight_core.dart';
 
 import 'src/platform/platform.dart' as platform;
 
-export 'package:ravensight_core/ravensight_core.dart' show RsListener, scrubText, microsFromDecimalString, microsFromRevenue, adFormatFrom, adFormats, adResults, sdkVersion;
+export 'package:ravensight_core/ravensight_core.dart' show PlaytestFrame, PlaytestFrameProvider, PlaytestViewProvider, RsListener, scrubText, microsFromDecimalString, microsFromRevenue, adFormatFrom, adFormats, adResults, sdkVersion;
 
 /// The player's consent model.
 enum RavensightConsent {
@@ -52,6 +54,14 @@ class Ravensight {
   // earlier launch saved, before it can be sent.
   static bool _resetIdentityAtInit = false;
 
+  // The playtest pause hook (one channel per process, checked once).
+  static RsPlaytestChannel? _playtest;
+  static bool _playtestChecked = false;
+  static bool Function(double scale)? _playtestHandler;
+  static bool _playtestUnscaledStops = false;
+  static PlaytestViewProvider? _playtestViewProvider;
+  static PlaytestFrameProvider? _playtestFrameProvider;
+
   /// How long a quit waits for the last batch.
   static const Duration quitTimeout = Duration(milliseconds: 1500);
 
@@ -60,6 +70,9 @@ class Ravensight {
   ///
   /// Without an [ingestKey] the SDK is inert: no files, no network. Pass
   /// [optional] to silence the one warning that prints.
+  ///
+  /// [playtestControl] false switches the playtest pause hook off (see
+  /// [setPlaytestTimeHandler]); it never starts outside a playtest anyway.
   static Future<bool> init({
     required String? ingestKey,
     String gameVersion = '1.0.0',
@@ -73,7 +86,11 @@ class Ravensight {
     Duration sessionTimeout = const Duration(minutes: 30),
     bool debug = false,
     bool optional = false,
+    bool playtestControl = true,
   }) async {
+    // Before the key check: a keyless development build can still be paused
+    // by a playtest; analytics stays off.
+    _startPlaytestControl(playtestControl);
     if (_core != null || _starting) return isEnabled;
     final key = (ingestKey ?? '').trim();
     _debug = debug;
@@ -149,6 +166,154 @@ class Ravensight {
       return isEnabled;
     } finally {
       _starting = false;
+    }
+  }
+
+  static void _startPlaytestControl(bool enabled) {
+    if (_playtestChecked) return;
+    _playtestChecked = true;
+    final channel = platform.startPlaytestControl(
+      switchedOff: !enabled,
+      handler: _playtestHandler,
+      unscaledTimeStops: _playtestUnscaledStops,
+      viewProvider: _playtestViewProvider,
+      frameProvider: _playtestFrameProvider,
+    );
+    if (channel == null) return;
+    _playtest = channel;
+    WidgetsFlutterBinding.ensureInitialized();
+    SchedulerBinding.instance.addPersistentFrameCallback((_) => _playtest?.engineFrame());
+  }
+
+  /// The playtest pause hook's scale for the game's own clock: `0` while a
+  /// playtest holds the game paused, below `1` when it asked for slow
+  /// motion, else `1`. Always `1` outside a playtest (the channel only
+  /// starts when the playtest runner launched a desktop build).
+  ///
+  /// Flutter has no single game clock the SDK could stop, so a game that
+  /// neither reads this nor registers [setPlaytestTimeHandler] is not paused.
+  static double get playtestTimeScale => _playtest?.engineScale ?? 1.0;
+
+  /// Lets a playtest pause, slow down and step the game. [handler] gets the
+  /// scale the game should run at (`0` paused) and returns true once it
+  /// applied it; false refuses a playtest's request and nothing changes (a
+  /// timed out pause or a lost playtest still ends). Register it before
+  /// [init] so the playtest learns the game can be paused. Set
+  /// [unscaledTimeStops] when nothing in the game moves on real time while
+  /// paused. Pass null to remove it.
+  static void setPlaytestTimeHandler(bool Function(double scale)? handler, {bool unscaledTimeStops = false}) {
+    _playtestHandler = handler;
+    _playtestUnscaledStops = unscaledTimeStops;
+    _playtest?.setHandler(handler, unscaledTimeStops: unscaledTimeStops);
+  }
+
+  /// Opt-in: gives a playtest the game's 3D view, so it can spot a player
+  /// stuck on the level or fallen out of the world, a camera inside a wall
+  /// or upside down, and moves that get nowhere. [provider] returns the
+  /// view right now as a plain map in metres with Y up, or null when there
+  /// is no 3D view (a menu, a loading screen):
+  ///
+  /// ```dart
+  /// Ravensight.setPlaytestViewProvider(() => {
+  ///   'camera': {'position': [0, 1.7, 4], 'forward': [0, 0, -1], 'up': [0, 1, 0], 'obstructed': false},
+  ///   'player': {'name': 'Player', 'position': [0, 0.9, 4], 'velocity': [0, 0, -3.5], 'grounded': true, 'against_wall': false},
+  ///   'world': {'min': [-30, -1, -30], 'max': [30, 12, 30]},
+  ///   'game_paused': false,
+  /// });
+  /// ```
+  ///
+  /// `player`, `world` and `camera.obstructed_by` are optional. The SDK
+  /// checks, rounds and caps the view before it is sent, and a provider
+  /// that throws answers no view. Register it before [init], together with
+  /// [setPlaytestTimeHandler]: the playtest is offered the view only when
+  /// both are set. It is called only when the local playtest runner that
+  /// launched the game asks; nothing is sent to Ravensight. Pass null to
+  /// remove it.
+  static void setPlaytestViewProvider(PlaytestViewProvider? provider) {
+    _playtestViewProvider = provider;
+    _playtest?.setViewProvider(provider);
+  }
+
+  /// Opt-in: lets a playtest see the game through frames the game takes
+  /// itself, so the playtest needs no permission to capture the screen.
+  /// [provider] returns the whole drawable area, at its pixel size, as a
+  /// PNG ([PlaytestFrame] with the PNG's width, height and bytes), or null
+  /// when there is no frame. It may return a Future. With a
+  /// [RepaintBoundary] around the game:
+  ///
+  /// ```dart
+  /// Ravensight.setPlaytestFrameProvider(() async {
+  ///   final boundary = gameKey.currentContext?.findRenderObject() as RenderRepaintBoundary?;
+  ///   if (boundary == null) return null;
+  ///   final image = await boundary.toImage(pixelRatio: View.of(gameKey.currentContext!).devicePixelRatio);
+  ///   final png = await image.toByteData(format: ui.ImageByteFormat.png);
+  ///   final frame = png == null ? null : PlaytestFrame(width: image.width, height: image.height, png: png.buffer.asUint8List());
+  ///   image.dispose();
+  ///   return frame;
+  /// });
+  /// ```
+  ///
+  /// The SDK sends no frame when the provider gives nothing, throws, gives
+  /// a side outside 1 to 16,384 pixels or more than 16,777,216 bytes, or
+  /// has not answered within 2,000 ms. Register it before [init], together
+  /// with [setPlaytestTimeHandler]: the playtest is offered frames only
+  /// when both are set. It is called only when the local playtest runner
+  /// that launched the game asks; nothing is sent to Ravensight. Pass null
+  /// to remove it.
+  static void setPlaytestFrameProvider(PlaytestFrameProvider? provider) {
+    _playtestFrameProvider = provider;
+    _playtest?.setFrameProvider(provider);
+  }
+
+  /// A ready-made frame provider for [setPlaytestFrameProvider]: the next
+  /// frame Flutter renders of the app's whole view (the first view, as the
+  /// player sees it, at its physical pixel size), as a PNG. Null when there
+  /// is no view yet or nothing has been painted. Needs no widget of its own:
+  ///
+  /// ```dart
+  /// Ravensight.setPlaytestTimeHandler((scale) { gameSpeed = scale; return true; });
+  /// Ravensight.setPlaytestFrameProvider(Ravensight.playtestViewFrames);
+  /// await Ravensight.init(ingestKey: '...');
+  /// ```
+  ///
+  /// The SDK calls it only when the local playtest runner that launched the
+  /// game asks for a frame; nothing is sent to Ravensight.
+  static Future<PlaytestFrame?> playtestViewFrames() async {
+    if (!_bindingReady) return null;
+    final binding = WidgetsBinding.instance;
+    // The next frame rendered, so the picture is what the player sees now;
+    // a paused game still renders when asked.
+    binding.scheduleFrame();
+    await binding.endOfFrame;
+    if (binding.renderViews.isEmpty) return null;
+    final view = binding.renderViews.first;
+    // RenderView's root layer is an OffsetLayer, read here because a frame
+    // of the whole view has no boundary of its own to ask.
+    // ignore: invalid_use_of_protected_member
+    final layer = view.layer;
+    if (layer is! OffsetLayer) return null;
+    // The root layer already scales logical pixels to physical ones, so the
+    // bounds are the physical size at a ratio of 1.
+    final physical = view.size * view.configuration.devicePixelRatio;
+    final width = physical.width.round(), height = physical.height.round();
+    if (width < 1 || height < 1) return null;
+    final image = await layer.toImage(Offset.zero & Size(width.toDouble(), height.toDouble()));
+    try {
+      final data = await image.toByteData(format: ImageByteFormat.png);
+      if (data == null) return null;
+      return PlaytestFrame(width: image.width, height: image.height, png: data.buffer.asUint8List(data.offsetInBytes, data.lengthInBytes));
+    } finally {
+      image.dispose();
+    }
+  }
+
+  // Whether the Flutter binding exists, without creating one.
+  static bool get _bindingReady {
+    try {
+      WidgetsBinding.instance;
+      return true;
+    } catch (_) {
+      return false;
     }
   }
 
@@ -487,5 +652,12 @@ class Ravensight {
     _heldAccountId = null;
     _heldCampaignLink = null;
     _resetIdentityAtInit = false;
+    _playtest?.close();
+    _playtest = null;
+    _playtestChecked = false;
+    _playtestHandler = null;
+    _playtestUnscaledStops = false;
+    _playtestViewProvider = null;
+    _playtestFrameProvider = null;
   }
 }

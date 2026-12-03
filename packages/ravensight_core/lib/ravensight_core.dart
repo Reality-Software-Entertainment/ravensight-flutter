@@ -6,5 +6,6 @@ library;
 
 export 'src/core.dart';
 export 'src/errors.dart';
+export 'src/playtest_control.dart';
 export 'src/scrub.dart';
 export 'src/wire.dart';

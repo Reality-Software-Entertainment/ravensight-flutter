@@ -1,5 +1,61 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- README: a macOS app (sandboxed by default) needs `com.apple.security.network.client` for the pause hook's loopback connection; checked with Kite Run, the platform's Flutter fixture, built with `flutter build macos --release` and played through `desktop_driver`.
+
+- Playtest pause hook: a Ravensight playtest of a desktop build can pause
+  the game between the playtester's decisions, slow it down or run it for
+  an exact stretch of game time. The game registers
+  `Ravensight.setPlaytestTimeHandler` (or reads
+  `Ravensight.playtestTimeScale` each frame); without a handler the
+  playtest is told the game cannot pause and plays it in real time. It
+  starts only when the playtest launched the game with its three
+  variables, on Windows, macOS or Linux, connects only to `127.0.0.1`,
+  proves both sides with a challenge and response so the launch secret is
+  never sent, always resumes on its own, and sends nothing to Ravensight.
+  `playtestControl: false` switches it off. The core and the channel are in
+  `ravensight_core` (`package:ravensight_core/playtest_io.dart` for the
+  socket), checked against the shared pause hook vectors.
+- Pause hook: a timed out pause and a lost playtest end the pause even when
+  the game's handler refuses or throws, and the `auto_resumed` notice says
+  `handler_refused`. Without a handler the hello says `pause_mode: "none"`
+  (`playtestHelloMode` in `ravensight_core`, checked against the shared
+  hello modes).
+- Pause hook: an opt-in 3D view for the playtest.
+  `Ravensight.setPlaytestViewProvider` registers a function that returns
+  the camera, the player and the level bounds as a map in metres with Y up
+  (or null for no view right now). With a time handler the hello offers
+  `view3d`, and a `state` request with `view3d: true` answers the view,
+  checked, rounded and capped (`encodePlaytestView3d` in
+  `ravensight_core`), or null when the provider has none or throws. Read
+  only by the playtest on the same machine that launched the game; nothing
+  is sent to Ravensight. Checked against the `view3d` section of the shared
+  pause hook vectors.
+- Pause hook: game frames for the playtest.
+  `Ravensight.setPlaytestFrameProvider` registers a function that returns
+  the game's current frame as a `PlaytestFrame` (the PNG's width, height
+  and bytes) or null, at once or as a `Future`, for example from a
+  `RepaintBoundary`. With a time handler the hello offers `frame`, and the
+  playtest sees the game through those frames, sent in pieces of 36,864
+  bytes, so it needs no screen capture permission. A provider that gives
+  nothing, throws, gives an image over the limits or nothing within 2,000
+  ms answers no frame. Read only by the playtest on the same machine that
+  launched the game; nothing is sent to Ravensight. Checked against the
+  `frame` section of the shared pause hook vectors.
+- Pause hook: `Ravensight.playtestViewFrames`, a ready-made frame
+  provider. It waits for the next frame Flutter draws and sends the app's
+  whole window at its pixel size (the window's size times its device pixel
+  ratio) as a PNG, or no frame before anything is drawn. Register it with
+  `Ravensight.setPlaytestFrameProvider(Ravensight.playtestViewFrames)`.
+
+### Fixed
+
+- The Flutter package's own code is now checked with `flutter analyze`
+  and `flutter test` (Flutter 3.50.1); the analysis skips build folders.
+
 ## 0.2.1 - 2026-11-29
 
 ### Changed
