@@ -4,6 +4,8 @@
 
 ### Added
 
+- README: a macOS app (sandboxed by default) needs `com.apple.security.network.client` for the pause hook's loopback connection; checked with Kite Run, the platform's Flutter fixture, built with `flutter build macos --release` and played through `desktop_driver`.
+
 - Playtest pause hook: a Ravensight playtest of a desktop build can pause
   the game between the playtester's decisions, slow it down or run it for
   an exact stretch of game time. The game registers

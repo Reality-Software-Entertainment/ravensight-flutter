@@ -247,6 +247,11 @@ How it stays safe:
   playtest records that your handler refused.
 - Each connection's challenge comes from `Random.secure()`.
 - It sends nothing to Ravensight and needs no ingest key.
+- On macOS a sandboxed app (Flutter's default) needs the
+  `com.apple.security.network.client` entitlement in
+  `macos/Runner/Release.entitlements` and `DebugProfile.entitlements` for the
+  connection to `127.0.0.1`; without it the hook never connects and the game
+  is played in real time. The SDK's analytics needs the same entitlement.
 
 ### 3D view for the playtest
 
