@@ -233,7 +233,7 @@ void main() {
       expect(w.requests.first.url, 'https://api.test/api/v1/settings');
       final session = jsonDecode(utf8.decode(w.requests[1].body!)) as Map<String, dynamic>;
       expect(session['platform'], 'android');
-      expect(session['sdk'], 'flutter/0.2.1');
+      expect(session['sdk'], 'flutter/0.3.0');
       expect(session['device'], {'model': 'Pixel 7', 'osVersion': '14'});
       expect(RegExp(r'^[0-9a-f]{32}-android$').hasMatch(session['deviceId'] as String), isTrue);
       expect(w.names, ['game_started']);

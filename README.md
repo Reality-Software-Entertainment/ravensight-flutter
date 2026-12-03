@@ -22,7 +22,7 @@ dependencies:
   ravensight:
     git:
       url: https://github.com/Reality-Software-Entertainment/ravensight-flutter
-      ref: v0.2.1
+      ref: v0.3.0
 ```
 
 The SDK's pure Dart core, `packages/ravensight_core`, comes from the same
