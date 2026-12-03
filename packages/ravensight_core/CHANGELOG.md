@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.3.0 - 2026-12-03
+
+- Released with ravensight 0.3.0. See the CHANGELOG.md at the root of the repository.
+
 ## 0.2.1 - 2026-11-29
 
 ### Changed
